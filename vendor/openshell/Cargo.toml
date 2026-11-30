@@ -17,13 +17,13 @@ repository = "https://github.com/NVIDIA/OpenShell"
 # The rest of OpenShell, from the revision driver/UPSTREAM.env names (keep the two in sync:
 # `mise run driver:check-pin` checks). The host supervisor and guest binaries the driver
 # embeds are built from that revision too.
-openshell-core = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9", default-features = false }
-openshell-isolation-interface = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9" }
-openshell-sandbox-backend = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9" }
-openshell-otel = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9" }
-openshell-otel-test-support = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9" }
-openshell-spiffe = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9" }
-openshell-crypto = { git = "https://github.com/NVIDIA/OpenShell", rev = "f16795bc76b13fcc35d8b0d2b49cfc788c701ef9", default-features = false, features = ["aws-lc"] }
+openshell-core = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092", default-features = false }
+openshell-isolation-interface = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092" }
+openshell-sandbox-backend = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092" }
+openshell-otel = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092" }
+openshell-otel-test-support = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092" }
+openshell-spiffe = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092" }
+openshell-crypto = { git = "https://github.com/mr-miles/OpenShell", rev = "36761e1a7b6d67a6a10417a5a56674d629594092", default-features = false, features = ["aws-lc"] }
 # Async runtime
 tokio = { version = "1.53.3", features = ["full"] }
 

@@ -2466,7 +2466,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2508,7 +2508,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken",
@@ -2576,7 +2576,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "hyper-util",
  "serde",
@@ -2589,7 +2589,7 @@ dependencies = [
 [[package]]
 name = "openshell-isolation-interface"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "openshell-core",
  "serde",
@@ -2601,7 +2601,7 @@ dependencies = [
 [[package]]
 name = "openshell-ocsf"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "chrono",
  "serde",
@@ -2615,7 +2615,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2647,7 +2647,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel-test-support"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "bytes",
  "http",
@@ -2671,7 +2671,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "miette",
  "noyalib",
@@ -2684,7 +2684,7 @@ dependencies = [
 [[package]]
 name = "openshell-sandbox-backend"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2716,7 +2716,7 @@ dependencies = [
 [[package]]
 name = "openshell-spiffe"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell?rev=f16795bc76b13fcc35d8b0d2b49cfc788c701ef9#f16795bc76b13fcc35d8b0d2b49cfc788c701ef9"
+source = "git+https://github.com/mr-miles/OpenShell?rev=36761e1a7b6d67a6a10417a5a56674d629594092#36761e1a7b6d67a6a10417a5a56674d629594092"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

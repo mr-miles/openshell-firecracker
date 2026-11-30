@@ -20,12 +20,11 @@ use crate::lifecycle::{
     extension_state_dir,
 };
 use crate::rootfs::{
-    clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
-    ext4_image_has_directory, extract_host_supervisor, extract_rootfs_archive_to,
-    prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
+    RootfsImageBatch, clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size,
+    create_rootfs_image_from_dir, ext4_image_has_directory, extract_host_supervisor,
+    extract_rootfs_archive_to, prepare_sandbox_rootfs_from_image_root, recover_rootfs_image,
     sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
-    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode,
-    validate_host_supervisor, write_rootfs_image_file,
+    sandbox_guest_user_ids_from_overlay_image, validate_host_supervisor,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bollard::Docker;
@@ -2389,7 +2388,7 @@ impl VmDriver {
             }
         }
 
-        if let Err(err) = inject_guest_init_dropins(&overlay_disk, &plan.guest_init_dropins) {
+        if let Err(err) = prepare_guest_overlay(&overlay_disk, &plan.guest_init_dropins) {
             self.lifecycle_extensions
                 .after_launch_failed(&sandbox, &state_dir, LaunchAbortReason::GuestPrepareFailed)
                 .await;
@@ -3581,6 +3580,23 @@ impl VmDriver {
         rootfs_tar: Option<&Path>,
         bootstrap_only: bool,
     ) -> Result<RuntimeImagePlan, Status> {
+        self.prepare_images(sandbox_id, image_ref, rootfs_tar, bootstrap_only)
+            .await
+    }
+
+    async fn prepare_images(
+        &self,
+        sandbox_id: &str,
+        image_ref: &str,
+        rootfs_tar: Option<&Path>,
+        bootstrap_only: bool,
+    ) -> Result<RuntimeImagePlan, Status> {
+        if let Some(plan) = self
+            .cached_digest_pinned_image_plan(sandbox_id, image_ref, rootfs_tar, bootstrap_only)
+            .await
+        {
+            return Ok(plan);
+        }
         match self
             .run_preparation_in_worker(sandbox_id, image_ref, rootfs_tar, bootstrap_only, None)
             .await?
@@ -3590,6 +3606,90 @@ impl VmDriver {
                 Err(Status::internal("image worker returned an overlay result"))
             }
         }
+    }
+
+    /// The image plan of a launch whose root disk is the bootstrap image,
+    /// pinned by digest and already cached, resolved in this process.
+    ///
+    /// The worker writes nothing for such a launch: the name has a registry
+    /// host, so it skips the local engine, and answers from the cache without
+    /// a registry call (`ensure_cached_registry_rootfs_image`). Answering here
+    /// spares the worker process (an exec of the driver binary and its exit
+    /// poll) on every such launch, with the same logs and events. Anything
+    /// else returns `None` before any log or event, and the worker prepares,
+    /// reports and fails exactly as before: a rootfs tar, a workload image
+    /// other than the bootstrap image, a tag, a name without a registry host
+    /// (local engine images), a cache miss, a registry credential
+    /// error, a missing bootstrap image, or a sandbox that is gone or
+    /// already preparing.
+    async fn cached_digest_pinned_image_plan(
+        &self,
+        sandbox_id: &str,
+        image_ref: &str,
+        rootfs_tar: Option<&Path>,
+        bootstrap_only: bool,
+    ) -> Option<RuntimeImagePlan> {
+        if rootfs_tar.is_some() {
+            return None;
+        }
+        let bootstrap_image_ref = self.bootstrap_image_ref().ok()?;
+        let resolved_ref = if bootstrap_only {
+            image_ref
+        } else if image_ref.trim() == bootstrap_image_ref.trim() {
+            bootstrap_image_ref.as_str()
+        } else {
+            return None;
+        };
+        {
+            let registry = self.registry.lock().await;
+            let record = registry.get(sandbox_id)?;
+            if record.deleting || record.preparation.is_some() {
+                return None;
+            }
+        }
+        // A name without a registry host comes only from the local engine.
+        if !crate::local_images::image_ref_has_registry_host(resolved_ref) {
+            return None;
+        }
+        let digest = parse_registry_reference(resolved_ref)
+            .ok()?
+            .digest()?
+            .to_owned();
+        let image_identity = bootstrap_image_cache_identity(&digest);
+        let image_path = image_cache_rootfs_image(&self.config.state_dir, &image_identity);
+        if tokio::fs::metadata(&image_path).await.is_err() || registry_auth(resolved_ref).is_err() {
+            return None;
+        }
+
+        let span = tracing::info_span!(
+            "vm.resolve_bootstrap_image",
+            otel.name = "vm.resolve_bootstrap_image",
+            otel.status_code = tracing::field::Empty,
+            sandbox.id = %sandbox_id,
+            image.ref = %bootstrap_image_ref,
+        );
+        async {
+            debug!(
+                image_ref = %resolved_ref,
+                "vm driver: image names a registry host, skipping the local engine"
+            );
+            info!(image_ref = %resolved_ref, "vm driver: ensuring cached root disk image (registry)");
+            info!(
+                image_identity = %image_identity,
+                image_path = %image_path.display(),
+                "vm driver: root disk image cache hit (digest-pinned, no registry call)"
+            );
+            self.publish_registry_cache_hit(sandbox_id, resolved_ref, &image_identity, &image_path)
+                .await;
+        }
+        .instrument(span)
+        .await;
+        Some(RuntimeImagePlan {
+            root_disk: image_path,
+            image_disk: None,
+            image_identity: image_identity.clone(),
+            bootstrap_image_identity: image_identity,
+        })
     }
 
     #[tracing::instrument(
@@ -7589,17 +7689,15 @@ async fn remove_runtime_generation_material(state_dir: &Path) -> Result<(), Stri
         let generation_for_cleanup = generation.clone();
         tokio::task::spawn_blocking(move || {
             let tls = guest_boundary_tls_paths(&generation_for_cleanup);
+            let mut batch = RootfsImageBatch::new(&overlay);
             for guest_path in [
                 PathBuf::from(guest_boundary_config_path(&generation_for_cleanup)),
                 tls.certificate_chain_path,
                 tls.private_key_path,
             ] {
-                remove_rootfs_image_file(
-                    &overlay,
-                    &overlay_upper_path(&guest_path.to_string_lossy()),
-                )?;
+                batch.remove_file(&overlay_upper_path(&guest_path.to_string_lossy()))?;
             }
-            Ok::<(), String>(())
+            batch.commit()
         })
         .await
         .map_err(|error| format!("guest authentication cleanup task failed: {error}"))??;
@@ -7803,8 +7901,9 @@ fn inject_guest_boundary_bundle(
         .encode()
         .map_err(|error| format!("encode VM boundary configuration: {error}"))?;
     let config_path = overlay_upper_path(guest_path);
-    write_rootfs_image_file(overlay_disk, &config_path, &encoded_config)?;
-    set_rootfs_image_file_mode(overlay_disk, &config_path, 0o600)?;
+    let mut batch = RootfsImageBatch::new(overlay_disk);
+    batch.write_file(&config_path, &encoded_config)?;
+    batch.set_file_mode(&config_path, 0o600)?;
     for (guest_path, contents) in [
         (
             tls.certificate_chain_path,
@@ -7813,10 +7912,37 @@ fn inject_guest_boundary_bundle(
         (tls.private_key_path, material.private_key_pem.as_bytes()),
     ] {
         let path = overlay_upper_path(guest_path.to_string_lossy().as_ref());
-        write_rootfs_image_file(overlay_disk, &path, contents)?;
-        set_rootfs_image_file_mode(overlay_disk, &path, 0o600)?;
+        batch.write_file(&path, contents)?;
+        batch.set_file_mode(&path, 0o600)?;
     }
-    Ok(())
+    batch.commit()
+}
+
+/// Write the launch's guest overlay files: the init drop-ins and their
+/// manifest. Every file is staged first and the overlay is written by one
+/// debugfs run ([`RootfsImageBatch`]), so a staging failure writes nothing.
+/// (Upstream also writes a mount manifest here; this driver refuses bind
+/// mounts and its guest init reads no manifest.)
+#[allow(clippy::result_large_err)]
+#[tracing::instrument(
+    name = "vm.prepare_guest",
+    skip(dropins),
+    fields(
+        otel.name = "vm.prepare_guest",
+        otel.status_code = tracing::field::Empty,
+        overlay.path = %overlay_disk.display(),
+        dropin.count = dropins.len(),
+    )
+)]
+fn prepare_guest_overlay(overlay_disk: &Path, dropins: &[GuestInitDropin]) -> Result<(), Status> {
+    let span_status = openshell_otel::ErrorStatusGuard::current();
+    let mut batch = RootfsImageBatch::new(overlay_disk);
+    let result = inject_guest_init_dropins(&mut batch, dropins).and_then(|()| {
+        batch
+            .commit()
+            .map_err(|error| Status::internal(format!("write VM guest overlay files: {error}")))
+    });
+    span_status.finish(result)
 }
 
 fn guest_boundary_config_path(generation: &str) -> String {
@@ -7835,21 +7961,10 @@ fn guest_boundary_tls_paths(generation: &str) -> SandboxTlsServerConfig {
 }
 
 #[allow(clippy::result_large_err)]
-#[tracing::instrument(
-    name = "vm.prepare_guest",
-    skip(dropins),
-    fields(
-        otel.name = "vm.prepare_guest",
-        otel.status_code = tracing::field::Empty,
-        overlay.path = %overlay_disk.display(),
-        dropin.count = dropins.len(),
-    )
-)]
 fn inject_guest_init_dropins(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     dropins: &[GuestInitDropin],
 ) -> Result<(), Status> {
-    let span_status = openshell_otel::ErrorStatusGuard::current();
     validate_guest_init_dropins(dropins).map_err(Status::failed_precondition)?;
 
     // Drop-ins are *executed* in a child shell by run_openshell_init_dropins
@@ -7858,13 +7973,15 @@ fn inject_guest_init_dropins(
     // contract drop-in authors should rely on.
     for dropin in dropins {
         let guest_path = overlay_upper_path(&format!("{GUEST_INIT_DROPIN_DIR}/{}", dropin.name));
-        write_rootfs_image_file(overlay_disk, &guest_path, &dropin.contents).map_err(|err| {
-            Status::internal(format!(
-                "write VM guest init drop-in '{}' failed: {err}",
-                dropin.name
-            ))
-        })?;
-        set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o755).map_err(|err| {
+        batch
+            .write_file(&guest_path, &dropin.contents)
+            .map_err(|err| {
+                Status::internal(format!(
+                    "write VM guest init drop-in '{}' failed: {err}",
+                    dropin.name
+                ))
+            })?;
+        batch.set_file_mode(&guest_path, 0o755).map_err(|err| {
             Status::internal(format!(
                 "set VM guest init drop-in '{}' executable failed: {err}",
                 dropin.name
@@ -7877,8 +7994,7 @@ fn inject_guest_init_dropins(
     // injected — so the guest always fails closed: only names the driver
     // explicitly injected this launch are eligible to run, and a guest
     // image cannot smuggle in extra `init.d` entries.
-    write_guest_init_dropin_manifest(overlay_disk, dropins)?;
-    span_status.finish(Ok(()))
+    write_guest_init_dropin_manifest(batch, dropins)
 }
 
 /// Build the corporate upstream-proxy arguments passed to host control.
@@ -7944,17 +8060,17 @@ fn render_guest_init_dropin_manifest(dropins: &[GuestInitDropin]) -> Vec<u8> {
 
 #[allow(clippy::result_large_err)]
 fn write_guest_init_dropin_manifest(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     dropins: &[GuestInitDropin],
 ) -> Result<(), Status> {
     let guest_path = overlay_upper_path(GUEST_INIT_DROPIN_MANIFEST);
     let contents = render_guest_init_dropin_manifest(dropins);
-    write_rootfs_image_file(overlay_disk, &guest_path, &contents).map_err(|err| {
+    batch.write_file(&guest_path, &contents).map_err(|err| {
         Status::internal(format!(
             "write VM guest init drop-in manifest failed: {err}"
         ))
     })?;
-    set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o644).map_err(|err| {
+    batch.set_file_mode(&guest_path, 0o644).map_err(|err| {
         Status::internal(format!(
             "set VM guest init drop-in manifest mode failed: {err}"
         ))
@@ -9646,7 +9762,7 @@ mod tests {
             );
             let invalid_dropin = GuestInitDropin::new("../invalid", Vec::new());
             assert!(
-                inject_guest_init_dropins(Path::new("/unused"), &[invalid_dropin]).is_err(),
+                prepare_guest_overlay(Path::new("/unused"), &[invalid_dropin]).is_err(),
                 "an invalid drop-in should fail after creating its span"
             );
         }
@@ -11281,6 +11397,234 @@ mod tests {
             .and_then(|record| record.provisioning_task)
             .unwrap();
         task.abort();
+    }
+
+    /// A driver whose image preparation worker records each run in
+    /// `worker-runs` and answers with `plan`, and a registered sandbox `id`.
+    async fn cached_image_test_driver(
+        root: &Path,
+        bootstrap_image: &str,
+        id: &str,
+        plan: &RuntimeImagePlan,
+    ) -> VmDriver {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.state_dir = root.to_path_buf();
+        driver.config.bootstrap_image = bootstrap_image.to_string();
+        driver.launcher_bin = root.join("worker");
+        let complete =
+            preparation::Message::Complete(Ok(preparation::Output::Images(plan.clone())));
+        fs::write(
+            root.join("images.json"),
+            serde_json::to_vec(&complete).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &driver.launcher_bin,
+            "#!/bin/sh\ncontrol=$(dirname \"$0\")\necho run >> \"$control/worker-runs\"\ncat \"$control/images.json\"\nprintf '\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&driver.launcher_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = sandboxes_root_dir(root).join(id);
+        create_private_dir_all(&state_dir).await.unwrap();
+        driver.registry.lock().await.insert(
+            id.to_string(),
+            SandboxRecord {
+                snapshot: Sandbox {
+                    id: id.to_string(),
+                    ..Default::default()
+                },
+                state_dir,
+                process: None,
+                provisioning_task: None,
+                preparation: None,
+                deleting: false,
+            },
+        );
+        driver
+    }
+
+    fn platform_event_reasons(
+        events: &mut broadcast::Receiver<WatchSandboxesEvent>,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Some(watch_sandboxes_event::Payload::PlatformEvent(value)) = event.payload
+                && let Some(event) = value.event
+            {
+                reasons.push(event.reason);
+            }
+        }
+        reasons
+    }
+
+    #[tokio::test]
+    async fn cached_digest_pinned_image_plan_skips_the_worker_only_on_a_digest_cache_hit() {
+        #[allow(clippy::struct_excessive_bools)]
+        struct Case<'a> {
+            name: &'static str,
+            bootstrap_ref: &'a str,
+            image_ref: &'a str,
+            rootfs_tar: bool,
+            cached: bool,
+            bootstrap_only: bool,
+            /// Answered without the worker.
+            fast: bool,
+        }
+        const DIGEST: &str =
+            "sha256:6c70a5370000000000000000000000000000000000000000000000000000beef";
+        let pinned = format!("registry.example.com/sandbox:1@{DIGEST}");
+        let tag = "registry.example.com/sandbox:1";
+        let other = "registry.example.com/other@sha256:00";
+        let local_pinned = format!("localhost/sandbox@{DIGEST}");
+        let identity = bootstrap_image_cache_identity(DIGEST);
+
+        let hit = Case {
+            name: "bootstrap-only hit",
+            bootstrap_ref: &pinned,
+            image_ref: &pinned,
+            rootfs_tar: false,
+            cached: true,
+            bootstrap_only: true,
+            fast: true,
+        };
+        let cases = [
+            Case {
+                name: "workload is the bootstrap image",
+                bootstrap_only: false,
+                ..hit
+            },
+            Case {
+                name: "cache miss",
+                cached: false,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "tag",
+                bootstrap_ref: tag,
+                image_ref: tag,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "other workload image",
+                image_ref: other,
+                bootstrap_only: false,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "rootfs tar",
+                rootfs_tar: true,
+                bootstrap_only: false,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "no registry host (local engine image)",
+                bootstrap_ref: &local_pinned,
+                image_ref: &local_pinned,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "locally built image",
+                bootstrap_ref: "openshell/sandbox-from:1",
+                image_ref: "openshell/sandbox-from:1",
+                fast: false,
+                ..hit
+            },
+            hit,
+        ];
+        for Case {
+            name: case,
+            bootstrap_ref,
+            image_ref,
+            rootfs_tar: tar,
+            cached,
+            bootstrap_only,
+            fast,
+        } in cases
+        {
+            let root = tempfile::tempdir().unwrap();
+            let cached_root = image_cache_rootfs_image(root.path(), &identity);
+            let worker_plan = RuntimeImagePlan {
+                root_disk: root.path().join("from-worker.ext4"),
+                image_disk: None,
+                image_identity: "worker".to_string(),
+                bootstrap_image_identity: "worker".to_string(),
+            };
+            let driver =
+                cached_image_test_driver(root.path(), bootstrap_ref, "sb", &worker_plan).await;
+            if cached {
+                fs::create_dir_all(cached_root.parent().unwrap()).unwrap();
+                fs::write(&cached_root, b"cached bootstrap").unwrap();
+            }
+            let tar_path = root.path().join("rootfs.tar");
+            let mut events = driver.events.subscribe();
+
+            let plan = driver
+                .prepare_images(
+                    "sb",
+                    image_ref,
+                    tar.then_some(tar_path.as_path()),
+                    bootstrap_only,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+
+            let worker_ran = root.path().join("worker-runs").exists();
+            assert_eq!(worker_ran, !fast, "{case}: worker ran");
+            if fast {
+                assert_eq!(plan.root_disk, cached_root, "{case}");
+                assert_eq!(plan.image_disk, None, "{case}");
+                assert_eq!(plan.image_identity, identity, "{case}");
+                assert_eq!(plan.bootstrap_image_identity, identity, "{case}");
+                assert_eq!(
+                    platform_event_reasons(&mut events),
+                    ["Pulling", "CacheHit", "Pulled"],
+                    "{case}: the worker's events"
+                );
+            } else {
+                assert_eq!(plan.root_disk, worker_plan.root_disk, "{case}");
+            }
+            assert!(
+                driver.registry.lock().await["sb"].preparation.is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_digest_pinned_image_plan_keeps_the_worker_path_errors() {
+        const PINNED: &str = "registry.example.com/sandbox@sha256:00";
+        let root = tempfile::tempdir().unwrap();
+        let plan = RuntimeImagePlan {
+            root_disk: root.path().join("unused"),
+            image_disk: None,
+            image_identity: String::new(),
+            bootstrap_image_identity: String::new(),
+        };
+        let driver = cached_image_test_driver(root.path(), PINNED, "sb", &plan).await;
+        let cached_root =
+            image_cache_rootfs_image(root.path(), &bootstrap_image_cache_identity("sha256:00"));
+        fs::create_dir_all(cached_root.parent().unwrap()).unwrap();
+        fs::write(&cached_root, b"cached bootstrap").unwrap();
+
+        let error = driver
+            .prepare_images("missing", PINNED, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Cancelled);
+        driver.registry.lock().await.get_mut("sb").unwrap().deleting = true;
+        let error = driver
+            .prepare_images("sb", PINNED, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Cancelled);
+        assert!(!root.path().join("worker-runs").exists());
     }
 
     #[tokio::test]

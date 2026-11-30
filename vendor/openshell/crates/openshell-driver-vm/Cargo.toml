@@ -118,6 +118,8 @@ defaults-without-telemetry = ["compute-driver"]
 [build-dependencies]
 # Generates the SPIFFE Workload API server stub without protoc.
 tonic-build = { version = "0.14", optional = true }
+# The guest runtime identity is hashed once, at build time (build.rs).
+sha2 = { workspace = true }
 
 [dev-dependencies]
 spiffe = { workspace = true }

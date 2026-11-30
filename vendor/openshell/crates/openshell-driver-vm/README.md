@@ -58,6 +58,13 @@ Changes from upstream:
   `off`) and `OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET` choose the engine. `DOCKER_HOST`,
   `OPENSHELL_PODMAN_SOCKET` and `podman info` are no longer consulted. See
   `src/local_images.rs`.
+- **Launch bookkeeping (from the fork's `patched` branch, ai-openshell/openshell#6056 and
+  #6057, not yet upstream).** A launch writes its overlay files in one `debugfs` run, the guest
+  runtime identity is hashed at build time, a cached host supervisor is re-hashed only when the
+  file changes, and a cached digest-pinned bootstrap image is resolved without a preparation
+  worker. Adapted here: no mount manifest is written (bind mounts are refused), and the
+  worker is skipped only for a name with a registry host, since those never consult a local
+  engine (see Image sources), so no engine is probed.
 - **Removed.** libkrun and its embedded runtime, QEMU, GPU passthrough and `openshell-vfio`,
   virtiofs bind mounts, and the backend negotiation in the lifecycle extension API. A
   sandbox that asks for a GPU or bind mounts is rejected.
