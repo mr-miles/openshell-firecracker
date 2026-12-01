@@ -64,8 +64,6 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tonic-prost = { workspace = true, optional = true }
 
 [features]
-# Portable test instrumentation, independent of the compute runtime.
-allocation-tracking = []
 default = ["compute-driver", "telemetry"]
 ## Build the standalone compute driver and its host runtime implementation.
 compute-driver = [

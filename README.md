@@ -48,8 +48,11 @@ The guest has no network device.
 ## The vendored driver
 
 `vendor/openshell` holds one crate: OpenShell's VM driver (`openshell-driver-vm`), taken from
-NVIDIA/OpenShell `main` at commit `f16795b` (after `v0.1.9`; not a release; pinned in [`driver/UPSTREAM.env`](driver/UPSTREAM.env)) and
-trimmed. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
+the `main` branch of the fork [mr-miles/OpenShell](https://github.com/mr-miles/OpenShell) at commit
+`594e6df` (pinned in [`driver/UPSTREAM.env`](driver/UPSTREAM.env)) and trimmed. The fork's `main`
+mirrors upstream `main`; at `594e6df` it includes release `v0.1.11`. This repository's `main`
+follows the head of the fork's `main`; a pin on a specific release or patched branch belongs
+on a trial branch, not here. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
 and friends) are **git dependencies on the same commit**, not copies, so building needs
 network access to GitHub. The changes from upstream are listed in
 [its README](vendor/openshell/crates/openshell-driver-vm/README.md): image `ENV` and
@@ -61,9 +64,10 @@ pinned commit when a release is made. `mise run driver:check-pin` fails if the r
 ### Compatibility
 
 The supervisor protocol is not stable across OpenShell revisions, so the gateway must come
-from a revision compatible with the one in `driver/UPSTREAM.env`, currently `main`
-at `f16795b`, which is not a release: build the gateway from that commit. Released gateways,
-`v0.1.9` included, have not been checked against it. `install.sh` prints
+from a revision compatible with the one in `driver/UPSTREAM.env`, currently the fork's `main`
+at `594e6df`, which is not a release: build the gateway from that commit. Its nearest release,
+`v0.1.11`, has the same driver crate but has not been checked as a gateway for it; older ones,
+`v0.1.10` included, have not been checked either. `install.sh` prints
 the commit the installed driver was built from and the gateway's reported version, and leaves
 the comparison to you.
 
