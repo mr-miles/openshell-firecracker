@@ -26,6 +26,15 @@ Changes from upstream:
   that attested process. It serves OIDC discovery and JWKS endpoints over HTTP. The server
   stub is generated in `build.rs` without `protoc`. See `src/supervisor_identity/` and
   "Supervisor identity" in the repository README.
+- **Shared supervisor** (off by default, `OPENSHELL_VM_SHARED_SUPERVISOR`). One
+  `openshell-supervisor --mode=shared` process for every sandbox instead of one each. The
+  driver serves the supervisor's private `openshell.supervisor.host.v1` assignment stream
+  itself, on a private Unix socket with a driver-minted token, using
+  `openshell-supervisor-control`'s controller as a one-member pool. Each generation keeps the
+  dedicated runtime-initiated Unix control socket, which the shared supervisor listens on
+  while it hosts the sandbox, so the guest side is unchanged. Needs the fork's supervisor
+  changes (`feat/shared-host-unix/mr-miles`). See `src/shared_supervisor.rs` and "Shared
+  supervisor" in the repository README.
 - **CPU and memory limits.** Upstream ignores a template's `cpu_limit` and `memory_limit`
   (`sandbox create --cpu / --memory`) and reports both limits unsupported. Here they set the
   VM's vCPUs (whole CPUs only, up to `OPENSHELL_VM_MAX_VCPUS`, at most 32) and memory (256 MiB
