@@ -67,9 +67,7 @@ use openshell_core::proto::compute::v1::{
     WatchSandboxesSandboxEvent, WorkloadIdentityRequest, compute_driver_server::ComputeDriver,
     watch_sandboxes_event,
 };
-use openshell_core::proto_struct::{
-    deserialize_optional_non_empty_string_list, struct_to_json_value,
-};
+use openshell_core::proto_struct::{deserialize_optional_non_empty_string_list, from_struct};
 use openshell_core::{
     NetworkSupervisorTrustBundle, network_trust::MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES,
 };
@@ -175,8 +173,8 @@ impl VmSandboxDriverConfig {
             return Ok(Self::default());
         };
 
-        let config: Self = serde_json::from_value(struct_to_json_value(config))
-            .map_err(|err| format!("invalid vm driver_config: {err}"))?;
+        let config: Self =
+            from_struct(config).map_err(|err| format!("invalid vm driver_config: {err}"))?;
         if config.mem_mib.is_some() {
             return Err("driver_config.mem_mib is no longer supported: \
                  set the memory with sandbox create --memory"

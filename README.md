@@ -48,8 +48,13 @@ The guest has no network device.
 ## The vendored driver
 
 `vendor/openshell` holds one crate: OpenShell's VM driver (`openshell-driver-vm`), taken from
-NVIDIA/OpenShell `main` at commit `f16795b` (after `v0.1.9`; not a release; pinned in [`driver/UPSTREAM.env`](driver/UPSTREAM.env)) and
-trimmed. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
+the `patched` branch of the fork [mr-miles/OpenShell](https://github.com/mr-miles/OpenShell) at commit
+`4a1528b` (pinned in [`driver/UPSTREAM.env`](driver/UPSTREAM.env)) and trimmed. That branch is OpenShell
+release `v0.1.11` plus fixes not yet merged upstream: the L7
+proxy keeps percent-encoded path bytes and signs S3 paths as AWS does, and the VM driver
+perf changes of ai-openshell/openshell#6056 and #6057 (fewer `debugfs` runs, hashes and worker
+processes per launch), and the shared supervisor host over Unix sockets that the driver's
+[shared supervisor](#shared-supervisor) needs. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
 and friends) are **git dependencies on the same commit**, not copies, so building needs
 network access to GitHub. The changes from upstream are listed in
 [its README](vendor/openshell/crates/openshell-driver-vm/README.md): image `ENV` and
@@ -61,9 +66,10 @@ pinned commit when a release is made. `mise run driver:check-pin` fails if the r
 ### Compatibility
 
 The supervisor protocol is not stable across OpenShell revisions, so the gateway must come
-from a revision compatible with the one in `driver/UPSTREAM.env`, currently `main`
-at `f16795b`, which is not a release: build the gateway from that commit. Released gateways,
-`v0.1.9` included, have not been checked against it. `install.sh` prints
+from a revision compatible with the one in `driver/UPSTREAM.env`, currently the fork's `patched`
+branch at `4a1528b`, which is not a release: build the gateway from that commit (or use the
+`v0.1.11` release, its base; the stack changes no gateway protocol). Older released gateways,
+`v0.1.10` included, have not been checked against it. `install.sh` prints
 the commit the installed driver was built from and the gateway's reported version, and leaves
 the comparison to you.
 

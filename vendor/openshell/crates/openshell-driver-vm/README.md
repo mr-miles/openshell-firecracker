@@ -69,6 +69,10 @@ Changes from upstream:
   `src/local_images.rs`.
 - **Removed.** libkrun and its embedded runtime, QEMU, GPU passthrough and `openshell-vfio`,
   virtiofs bind mounts, and the backend negotiation in the lifecycle extension API. A
-  sandbox that asks for a GPU or bind mounts is rejected.
+  sandbox that asks for a GPU or bind mounts is rejected. Also the launched mode upstream
+  added in v0.1.11 (`serve` and `preflight`, with the table on stdin and the gateway's
+  `Configure` call, in `src/serve.rs`, `src/settings.rs` and `src/listener.rs`): this driver
+  runs as an external service the gateway reaches by `socket_path`, so it keeps the flag and
+  environment mode, which upstream still supports.
 
 Kept: Docker/Podman and registry image sources, rootfs tar uploads, telemetry.
