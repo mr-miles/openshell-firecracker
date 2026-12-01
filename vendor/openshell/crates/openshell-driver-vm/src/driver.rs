@@ -20,13 +20,13 @@ use crate::lifecycle::{
     extension_state_dir,
 };
 use crate::rootfs::{
-    clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
-    ext4_image_has_directory, extract_host_supervisor, extract_rootfs_archive_to,
-    prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
+    RootfsImageBatch, clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size,
+    create_rootfs_image_from_dir, ext4_image_has_directory, extract_host_supervisor,
+    extract_rootfs_archive_to, prepare_sandbox_rootfs_from_image_root, recover_rootfs_image,
     sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
-    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode,
-    validate_host_supervisor, write_rootfs_image_file,
+    sandbox_guest_user_ids_from_overlay_image, validate_host_supervisor,
 };
+use crate::shared_supervisor::{RouteState, SharedSupervisorHost, SharedSupervisorSettings};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bollard::Docker;
 use bollard::errors::Error as BollardError;
@@ -66,9 +66,7 @@ use openshell_core::proto::compute::v1::{
     WatchSandboxesSandboxEvent, WorkloadIdentityRequest, compute_driver_server::ComputeDriver,
     watch_sandboxes_event,
 };
-use openshell_core::proto_struct::{
-    deserialize_optional_non_empty_string_list, struct_to_json_value,
-};
+use openshell_core::proto_struct::{deserialize_optional_non_empty_string_list, from_struct};
 use openshell_core::{
     NetworkSupervisorTrustBundle, network_trust::MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES,
 };
@@ -174,8 +172,8 @@ impl VmSandboxDriverConfig {
             return Ok(Self::default());
         };
 
-        let config: Self = serde_json::from_value(struct_to_json_value(config))
-            .map_err(|err| format!("invalid vm driver_config: {err}"))?;
+        let config: Self =
+            from_struct(config).map_err(|err| format!("invalid vm driver_config: {err}"))?;
         if config.mem_mib.is_some() {
             return Err("driver_config.mem_mib is no longer supported: \
                  set the memory with sandbox create --memory"
@@ -264,6 +262,14 @@ const HOST_ADDITIONAL_CA_TEMP_SUFFIX: &str = ".tmp";
 const DRIVER_ADMITTED_BACKEND: &str = openshell_sandbox_backend::BACKEND_NAME;
 const HOST_SUPERVISOR_BINARY: &str = "host-runtime/openshell-supervisor";
 const VM_CONTROL_SOCKET: &str = "control.sock";
+/// Shared supervisor state under the driver's state directory (not in upstream).
+const SHARED_SUPERVISOR_DIR: &str = "shared-supervisor";
+/// Shared supervisor per-sandbox files under the socket root, kept short for
+/// Unix socket paths. `@` never appears in a sandbox ID, so it cannot collide
+/// with a sandbox's socket directory.
+const SHARED_SUPERVISOR_SOCKET_DIR: &str = "@s";
+/// The shared supervisor's assignment stream socket under the socket root.
+const SHARED_SUPERVISOR_HOST_SOCKET: &str = "@host.sock";
 const VM_CONTROL_PORT: u32 = 5500;
 /// Guest path of the driver-authored manifest enumerating which
 /// `init.d` drop-ins the guest init script is allowed to execute.
@@ -497,6 +503,11 @@ pub struct VmDriverConfig {
     /// See [`crate::local_images`].
     #[serde(default)]
     pub local_image_source: crate::local_images::LocalImageSourceConfig,
+
+    /// Run one host supervisor for every sandbox instead of one per sandbox
+    /// (not in upstream). Off: one supervisor per sandbox, as upstream.
+    #[serde(default)]
+    pub shared_supervisor: bool,
 }
 
 /// Redacting `Debug` so a proxy URL or credential path never reaches a log.
@@ -575,6 +586,7 @@ impl std::fmt::Debug for VmDriverConfig {
                 &self.image_cache_max_idle_hours,
             )
             .field("local_image_source", &self.local_image_source)
+            .field("shared_supervisor", &self.shared_supervisor)
             .finish()
     }
 }
@@ -628,6 +640,7 @@ impl Default for VmDriverConfig {
             sandbox_storage: crate::sandbox_storage::SandboxStorageConfig::default(),
             image_cache_max_idle_hours: 0,
             local_image_source: crate::local_images::LocalImageSourceConfig::default(),
+            shared_supervisor: false,
         }
     }
 }
@@ -663,6 +676,35 @@ impl VmDriverConfig {
             return Err("provider_spiffe_allow_guest_tcp is set but no provider_spiffe_workload_api_tcp_endpoint is configured".to_string());
         }
         Ok(())
+    }
+
+    /// The shared supervisor runs every sandbox with the same settings and
+    /// without per-sandbox supervisor processes, so options that need either
+    /// are refused rather than silently dropped.
+    pub fn validate_shared_supervisor_config(&self) -> Result<(), String> {
+        if !self.shared_supervisor {
+            return Ok(());
+        }
+        let refused = [
+            (
+                self.supervisor_identity.enabled,
+                "supervisor identity (OPENSHELL_VM_SUPERVISOR_IDENTITY) attests one supervisor process per sandbox",
+            ),
+            (
+                self.additional_ca_bundle.is_some() || self.additional_ca_snapshot.is_some(),
+                "the shared supervisor does not support the network supervisor additional destination CA",
+            ),
+            (
+                self.upstream_proxy.https_proxy.is_some(),
+                "the shared supervisor does not support an upstream proxy",
+            ),
+        ];
+        match refused.iter().find(|(set, _)| *set) {
+            Some((_, reason)) => Err(format!(
+                "OPENSHELL_VM_SHARED_SUPERVISOR cannot be combined with this configuration: {reason}"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Most memory a sandbox may request: `max_mem_mib`, or `mem_mib` when
@@ -1261,10 +1303,29 @@ struct HostSupervisor {
     supervisor_identity: Option<crate::supervisor_identity::SandboxEndpoint>,
 }
 
+/// A sandbox's place on the shared host supervisor (not in upstream).
+#[derive(Debug)]
+struct SharedAttachment {
+    host: Arc<SharedSupervisorHost>,
+    route: String,
+    /// The VM's control socket, which the supervisor listens on while it
+    /// hosts the sandbox and unlinks when it lets go of it.
+    control_socket: PathBuf,
+}
+
+impl Drop for SharedAttachment {
+    fn drop(&mut self) {
+        self.host.forget(&self.route);
+    }
+}
+
 #[derive(Debug)]
 struct VmProcess {
     child: Child,
-    supervisor: Child,
+    /// The sandbox's dedicated host supervisor; `None` on the shared one.
+    supervisor: Option<Child>,
+    /// The sandbox's route on the shared supervisor (not in upstream).
+    shared: Option<SharedAttachment>,
     supervisor_liveness: Option<fs::File>,
     /// This sandbox's Workload API, while supervisor identity is enabled.
     supervisor_identity: Option<crate::supervisor_identity::SandboxEndpoint>,
@@ -1373,6 +1434,9 @@ pub struct VmDriver {
     supervisor_identity: Option<Arc<crate::supervisor_identity::SupervisorIdentity>>,
     /// Where the driver is in its shutdown ([`VmDriver::shutdown`]).
     shutdown: Arc<watch::Sender<ShutdownPhase>>,
+    /// The host supervisor every sandbox shares, started by the first launch
+    /// while `shared_supervisor` is on (not in upstream).
+    shared_supervisor: Arc<tokio::sync::OnceCell<Arc<SharedSupervisorHost>>>,
 }
 
 /// The driver's progress through [`VmDriver::shutdown`].
@@ -1431,6 +1495,7 @@ impl VmDriver {
             .map_err(|err| err.message().to_string())?;
         config.validate_sandbox_identity()?;
         config.validate_runtime_security_config()?;
+        config.validate_shared_supervisor_config()?;
         config.local_image_source.validate()?;
         info!(
             mode = config.local_image_source.mode.as_str(),
@@ -1529,6 +1594,7 @@ impl VmDriver {
             lifecycle_extensions: Arc::new(lifecycle_extensions),
             shutdown: new_shutdown_state(),
             supervisor_identity,
+            shared_supervisor: Arc::default(),
         };
         preparation::reconcile(&image_cache_root_dir(&driver.config.state_dir))
             .map_err(|error| format!("reconcile image preparation staging: {error}"))?;
@@ -1660,6 +1726,96 @@ impl VmDriver {
         .await
         .map_err(|error| Status::internal(format!("stage additional CA task panicked: {error}")))?
         .map_err(|error| Status::internal(format!("stage host additional CA: {error}")))
+    }
+
+    /// The shared host supervisor, started on first use (not in upstream).
+    async fn shared_supervisor_host(
+        &self,
+        tls_paths: Option<&VmDriverTlsPaths>,
+    ) -> Result<Arc<SharedSupervisorHost>, Status> {
+        if let Some(host) = self.shared_supervisor.get() {
+            return Ok(host.clone());
+        }
+        let supervisor_binary = self.host_supervisor_binary().await?;
+        let (gateway_endpoint, gateway_tls_server_name) =
+            host_control_openshell_endpoint(&self.config.grpc_endpoint)
+                .map_err(Status::failed_precondition)?;
+        let mut environment = vec![
+            (
+                openshell_core::sandbox_env::LOG_LEVEL.to_string(),
+                self.config.log_level.clone(),
+            ),
+            (
+                openshell_core::sandbox_env::TELEMETRY_ENABLED.to_string(),
+                openshell_core::telemetry::enabled_env_value().to_string(),
+            ),
+        ];
+        if let Some(name) = &self.config.supervisor_gateway_name {
+            environment.push((
+                openshell_core::sandbox_env::GATEWAY_NAME.to_string(),
+                name.clone(),
+            ));
+        }
+        let settings = SharedSupervisorSettings {
+            supervisor_binary,
+            dir: self.config.state_dir.join(SHARED_SUPERVISOR_DIR),
+            session_root: self.socket_root.join(SHARED_SUPERVISOR_SOCKET_DIR),
+            host_socket: self.socket_root.join(SHARED_SUPERVISOR_HOST_SOCKET),
+            gateway_endpoint,
+            gateway_tls_server_name,
+            gateway_ca: tls_paths.map(|paths| paths.ca.clone()),
+            environment,
+            args: self.config.ipv6_egress.supervisor_args(),
+        };
+        self.shared_supervisor
+            .get_or_try_init(|| async { SharedSupervisorHost::start(settings) })
+            .await
+            .cloned()
+            .map_err(|error| Status::unavailable(format!("start the shared supervisor: {error}")))
+    }
+
+    /// Hand one generation to the shared supervisor, which listens on its
+    /// control socket while it hosts it (not in upstream).
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_shared_supervisor(
+        &self,
+        sandbox: &Sandbox,
+        route: &str,
+        runtime_descriptor: &SandboxRuntimeDescriptor,
+        auth_bundle: &openshell_core::jwt::SupervisorAuthBundle,
+        image_ref: &str,
+        workdir: Option<&str>,
+        tls_paths: Option<&VmDriverTlsPaths>,
+        control_socket: &Path,
+    ) -> Result<SharedAttachment, Status> {
+        let host = self.shared_supervisor_host(tls_paths).await?;
+        let main_process_spec = openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
+            sandbox.spec.as_ref(),
+        )
+        .map_err(|error| Status::internal(format!("encode main process spec: {error}")))?;
+        let (assignment, auth_epoch) = crate::shared_supervisor::InstanceLaunch {
+            route: route.to_string(),
+            sandbox_id: sandbox.id.clone(),
+            sandbox_name: sandbox.name.clone(),
+            runtime_descriptor: runtime_descriptor.clone(),
+            auth: auth_bundle.clone(),
+            main_process_spec,
+            workdir: workdir.map(str::to_string),
+            container_image: image_ref.to_string(),
+        }
+        .into_assignment()
+        .map_err(Status::internal)?;
+        // From here the attachment forgets the route if the launch fails.
+        let attachment = SharedAttachment {
+            host: host.clone(),
+            route: route.to_string(),
+            control_socket: control_socket.to_path_buf(),
+        };
+        host.launch(assignment, auth_epoch)
+            .await
+            .map_err(Status::unavailable)?;
+        info!(sandbox_id = %sandbox.id, %route, "vm driver: sandbox assigned to the shared supervisor");
+        Ok(attachment)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2389,7 +2545,7 @@ impl VmDriver {
             }
         }
 
-        if let Err(err) = inject_guest_init_dropins(&overlay_disk, &plan.guest_init_dropins) {
+        if let Err(err) = prepare_guest_overlay(&overlay_disk, &plan.guest_init_dropins) {
             self.lifecycle_extensions
                 .after_launch_failed(&sandbox, &state_dir, LaunchAbortReason::GuestPrepareFailed)
                 .await;
@@ -2408,6 +2564,13 @@ impl VmDriver {
             server_name: channel_tls.server_name.clone(),
             trust_anchor_pem: channel_tls.trust_anchor_pem.clone(),
         };
+        // The shared supervisor listens on the same control socket a dedicated
+        // one does, while it hosts the sandbox; a route keys the generation
+        // on it and never goes on the wire.
+        let shared_route = self
+            .config
+            .shared_supervisor
+            .then(openshell_sandbox_backend::runtime_routed::new_route_handle);
         let transport = SandboxTransport::RuntimeInitiatedUnix {
             socket_path: control_socket.clone(),
         };
@@ -2482,6 +2645,24 @@ impl VmDriver {
         command.arg("--vm-vcpus").arg(plan.vcpus.to_string());
         command.arg("--vm-mem-mib").arg(plan.mem_mib.to_string());
         let _ = tokio::fs::remove_file(&control_socket).await;
+        // The shared supervisor takes the generation before the VM boots and
+        // listens on its control socket, as a dedicated supervisor would.
+        let mut shared_attachment = match &shared_route {
+            Some(route) => Some(
+                self.attach_shared_supervisor(
+                    &sandbox,
+                    route,
+                    &runtime_descriptor,
+                    &launch_authentication.supervisor,
+                    &image_ref,
+                    workdir.as_deref(),
+                    tls_paths.as_ref(),
+                    &control_socket,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         command
             .arg("--vm-vsock-runtime-initiated")
             .arg("--vm-vsock-control-port")
@@ -2549,38 +2730,51 @@ impl VmDriver {
             launcher_pid = child.id().unwrap_or(0),
                 "vm driver: launcher spawned"
         );
-        let host_supervisor = match self
-            .spawn_host_supervisor(
-                &sandbox,
-                &state_dir,
-                tls_paths.as_ref(),
-                &runtime_descriptor,
-                &launch_authentication.supervisor,
-                sandbox_owner_state,
-                workdir.as_deref(),
-            )
-            .await
-        {
-            Ok(supervisor) => supervisor,
-            Err(error) => {
-                let _ = terminate_vm_process(&mut child).await;
-                self.lifecycle_extensions
-                    .after_launch_failed(
-                        &sandbox,
-                        &state_dir,
-                        LaunchAbortReason::LauncherSpawnFailed,
-                    )
-                    .await;
-                return Err(error);
+        let process = if let Some(shared) = shared_attachment.take() {
+            VmProcess {
+                child,
+                supervisor: None,
+                shared: Some(shared),
+                supervisor_liveness: None,
+                deleting: false,
+                supervisor_identity: None,
+            }
+        } else {
+            let host_supervisor = match self
+                .spawn_host_supervisor(
+                    &sandbox,
+                    &state_dir,
+                    tls_paths.as_ref(),
+                    &runtime_descriptor,
+                    &launch_authentication.supervisor,
+                    sandbox_owner_state,
+                    workdir.as_deref(),
+                )
+                .await
+            {
+                Ok(supervisor) => supervisor,
+                Err(error) => {
+                    let _ = terminate_vm_process(&mut child).await;
+                    self.lifecycle_extensions
+                        .after_launch_failed(
+                            &sandbox,
+                            &state_dir,
+                            LaunchAbortReason::LauncherSpawnFailed,
+                        )
+                        .await;
+                    return Err(error);
+                }
+            };
+            VmProcess {
+                child,
+                supervisor: Some(host_supervisor.child),
+                shared: None,
+                supervisor_liveness: host_supervisor.liveness,
+                deleting: false,
+                supervisor_identity: host_supervisor.supervisor_identity,
             }
         };
-        let process = Arc::new(Mutex::new(VmProcess {
-            child,
-            supervisor: host_supervisor.child,
-            supervisor_liveness: host_supervisor.liveness,
-            deleting: false,
-            supervisor_identity: host_supervisor.supervisor_identity,
-        }));
+        let process = Arc::new(Mutex::new(process));
 
         let mut process_to_stop = None;
         let mut snapshot_to_publish = None;
@@ -3581,6 +3775,23 @@ impl VmDriver {
         rootfs_tar: Option<&Path>,
         bootstrap_only: bool,
     ) -> Result<RuntimeImagePlan, Status> {
+        self.prepare_images(sandbox_id, image_ref, rootfs_tar, bootstrap_only)
+            .await
+    }
+
+    async fn prepare_images(
+        &self,
+        sandbox_id: &str,
+        image_ref: &str,
+        rootfs_tar: Option<&Path>,
+        bootstrap_only: bool,
+    ) -> Result<RuntimeImagePlan, Status> {
+        if let Some(plan) = self
+            .cached_digest_pinned_image_plan(sandbox_id, image_ref, rootfs_tar, bootstrap_only)
+            .await
+        {
+            return Ok(plan);
+        }
         match self
             .run_preparation_in_worker(sandbox_id, image_ref, rootfs_tar, bootstrap_only, None)
             .await?
@@ -3590,6 +3801,90 @@ impl VmDriver {
                 Err(Status::internal("image worker returned an overlay result"))
             }
         }
+    }
+
+    /// The image plan of a launch whose root disk is the bootstrap image,
+    /// pinned by digest and already cached, resolved in this process.
+    ///
+    /// The worker writes nothing for such a launch: the name has a registry
+    /// host, so it skips the local engine, and answers from the cache without
+    /// a registry call (`ensure_cached_registry_rootfs_image`). Answering here
+    /// spares the worker process (an exec of the driver binary and its exit
+    /// poll) on every such launch, with the same logs and events. Anything
+    /// else returns `None` before any log or event, and the worker prepares,
+    /// reports and fails exactly as before: a rootfs tar, a workload image
+    /// other than the bootstrap image, a tag, a name without a registry host
+    /// (local engine images), a cache miss, a registry credential
+    /// error, a missing bootstrap image, or a sandbox that is gone or
+    /// already preparing.
+    async fn cached_digest_pinned_image_plan(
+        &self,
+        sandbox_id: &str,
+        image_ref: &str,
+        rootfs_tar: Option<&Path>,
+        bootstrap_only: bool,
+    ) -> Option<RuntimeImagePlan> {
+        if rootfs_tar.is_some() {
+            return None;
+        }
+        let bootstrap_image_ref = self.bootstrap_image_ref().ok()?;
+        let resolved_ref = if bootstrap_only {
+            image_ref
+        } else if image_ref.trim() == bootstrap_image_ref.trim() {
+            bootstrap_image_ref.as_str()
+        } else {
+            return None;
+        };
+        {
+            let registry = self.registry.lock().await;
+            let record = registry.get(sandbox_id)?;
+            if record.deleting || record.preparation.is_some() {
+                return None;
+            }
+        }
+        // A name without a registry host comes only from the local engine.
+        if !crate::local_images::image_ref_has_registry_host(resolved_ref) {
+            return None;
+        }
+        let digest = parse_registry_reference(resolved_ref)
+            .ok()?
+            .digest()?
+            .to_owned();
+        let image_identity = bootstrap_image_cache_identity(&digest);
+        let image_path = image_cache_rootfs_image(&self.config.state_dir, &image_identity);
+        if tokio::fs::metadata(&image_path).await.is_err() || registry_auth(resolved_ref).is_err() {
+            return None;
+        }
+
+        let span = tracing::info_span!(
+            "vm.resolve_bootstrap_image",
+            otel.name = "vm.resolve_bootstrap_image",
+            otel.status_code = tracing::field::Empty,
+            sandbox.id = %sandbox_id,
+            image.ref = %bootstrap_image_ref,
+        );
+        async {
+            debug!(
+                image_ref = %resolved_ref,
+                "vm driver: image names a registry host, skipping the local engine"
+            );
+            info!(image_ref = %resolved_ref, "vm driver: ensuring cached root disk image (registry)");
+            info!(
+                image_identity = %image_identity,
+                image_path = %image_path.display(),
+                "vm driver: root disk image cache hit (digest-pinned, no registry call)"
+            );
+            self.publish_registry_cache_hit(sandbox_id, resolved_ref, &image_identity, &image_path)
+                .await;
+        }
+        .instrument(span)
+        .await;
+        Some(RuntimeImagePlan {
+            root_disk: image_path,
+            image_disk: None,
+            image_identity: image_identity.clone(),
+            bootstrap_image_identity: image_identity,
+        })
     }
 
     #[tracing::instrument(
@@ -5389,12 +5684,25 @@ impl VmDriver {
                 if process.deleting {
                     return;
                 }
+                let process = &mut *process;
+                let exited = |component: &'static str, status: ExitStatus| {
+                    let message = status.code().map_or_else(
+                        || format!("{component} process exited"),
+                        |code| format!("{component} process exited with status {code}"),
+                    );
+                    (component, message)
+                };
                 match process.child.try_wait() {
-                    Ok(Some(status)) => Ok(Some(("VM", status))),
-                    Ok(None) => process
-                        .supervisor
-                        .try_wait()
-                        .map(|status| status.map(|status| ("host supervisor", status))),
+                    Ok(Some(status)) => Ok(Some(exited("VM", status))),
+                    Ok(None) => match (process.supervisor.as_mut(), process.shared.as_ref()) {
+                        (Some(supervisor), _) => supervisor
+                            .try_wait()
+                            .map(|status| status.map(|status| exited("host supervisor", status))),
+                        (None, Some(shared)) => {
+                            Ok(shared_route_exit(&shared.host.route_state(&shared.route)))
+                        }
+                        (None, None) => Ok(None),
+                    },
                     Err(error) => Err(error),
                 }
             };
@@ -5425,7 +5733,7 @@ impl VmDriver {
                 }
             };
 
-            if let Some((component, status)) = exit_status {
+            if let Some((component, mut message)) = exit_status {
                 let state_dir = {
                     let registry = self.registry.lock().await;
                     registry
@@ -5447,16 +5755,17 @@ impl VmDriver {
                 }
                 {
                     let mut process = process.lock().await;
+                    // The shared supervisor's route goes with the VM either
+                    // way; dropping the attachment withdraws it.
+                    process.shared.take();
                     if component == "VM" {
-                        let _ = terminate_vm_process(&mut process.supervisor).await;
+                        if let Some(supervisor) = process.supervisor.as_mut() {
+                            let _ = terminate_vm_process(supervisor).await;
+                        }
                     } else {
                         let _ = terminate_vm_process(&mut process.child).await;
                     }
                 }
-                let mut message = status.code().map_or_else(
-                    || format!("{component} process exited"),
-                    |code| format!("{component} process exited with status {code}"),
-                );
                 if component == "host supervisor"
                     && let Some(state_dir) = state_dir.as_deref()
                     && let Some(stderr) = read_vm_console_tail(
@@ -5598,6 +5907,7 @@ pub async fn run_image_preparation_worker(request_path: &Path) -> Result<(), Str
         lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
         shutdown: new_shutdown_state(),
         supervisor_identity: None,
+        shared_supervisor: Arc::default(),
     };
     let prepare = async {
         if let Some(overlay) = request.overlay {
@@ -7589,17 +7899,15 @@ async fn remove_runtime_generation_material(state_dir: &Path) -> Result<(), Stri
         let generation_for_cleanup = generation.clone();
         tokio::task::spawn_blocking(move || {
             let tls = guest_boundary_tls_paths(&generation_for_cleanup);
+            let mut batch = RootfsImageBatch::new(&overlay);
             for guest_path in [
                 PathBuf::from(guest_boundary_config_path(&generation_for_cleanup)),
                 tls.certificate_chain_path,
                 tls.private_key_path,
             ] {
-                remove_rootfs_image_file(
-                    &overlay,
-                    &overlay_upper_path(&guest_path.to_string_lossy()),
-                )?;
+                batch.remove_file(&overlay_upper_path(&guest_path.to_string_lossy()))?;
             }
-            Ok::<(), String>(())
+            batch.commit()
         })
         .await
         .map_err(|error| format!("guest authentication cleanup task failed: {error}"))??;
@@ -7803,8 +8111,9 @@ fn inject_guest_boundary_bundle(
         .encode()
         .map_err(|error| format!("encode VM boundary configuration: {error}"))?;
     let config_path = overlay_upper_path(guest_path);
-    write_rootfs_image_file(overlay_disk, &config_path, &encoded_config)?;
-    set_rootfs_image_file_mode(overlay_disk, &config_path, 0o600)?;
+    let mut batch = RootfsImageBatch::new(overlay_disk);
+    batch.write_file(&config_path, &encoded_config)?;
+    batch.set_file_mode(&config_path, 0o600)?;
     for (guest_path, contents) in [
         (
             tls.certificate_chain_path,
@@ -7813,10 +8122,37 @@ fn inject_guest_boundary_bundle(
         (tls.private_key_path, material.private_key_pem.as_bytes()),
     ] {
         let path = overlay_upper_path(guest_path.to_string_lossy().as_ref());
-        write_rootfs_image_file(overlay_disk, &path, contents)?;
-        set_rootfs_image_file_mode(overlay_disk, &path, 0o600)?;
+        batch.write_file(&path, contents)?;
+        batch.set_file_mode(&path, 0o600)?;
     }
-    Ok(())
+    batch.commit()
+}
+
+/// Write the launch's guest overlay files: the init drop-ins and their
+/// manifest. Every file is staged first and the overlay is written by one
+/// debugfs run ([`RootfsImageBatch`]), so a staging failure writes nothing.
+/// (Upstream also writes a mount manifest here; this driver refuses bind
+/// mounts and its guest init reads no manifest.)
+#[allow(clippy::result_large_err)]
+#[tracing::instrument(
+    name = "vm.prepare_guest",
+    skip(dropins),
+    fields(
+        otel.name = "vm.prepare_guest",
+        otel.status_code = tracing::field::Empty,
+        overlay.path = %overlay_disk.display(),
+        dropin.count = dropins.len(),
+    )
+)]
+fn prepare_guest_overlay(overlay_disk: &Path, dropins: &[GuestInitDropin]) -> Result<(), Status> {
+    let span_status = openshell_otel::ErrorStatusGuard::current();
+    let mut batch = RootfsImageBatch::new(overlay_disk);
+    let result = inject_guest_init_dropins(&mut batch, dropins).and_then(|()| {
+        batch
+            .commit()
+            .map_err(|error| Status::internal(format!("write VM guest overlay files: {error}")))
+    });
+    span_status.finish(result)
 }
 
 fn guest_boundary_config_path(generation: &str) -> String {
@@ -7835,21 +8171,10 @@ fn guest_boundary_tls_paths(generation: &str) -> SandboxTlsServerConfig {
 }
 
 #[allow(clippy::result_large_err)]
-#[tracing::instrument(
-    name = "vm.prepare_guest",
-    skip(dropins),
-    fields(
-        otel.name = "vm.prepare_guest",
-        otel.status_code = tracing::field::Empty,
-        overlay.path = %overlay_disk.display(),
-        dropin.count = dropins.len(),
-    )
-)]
 fn inject_guest_init_dropins(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     dropins: &[GuestInitDropin],
 ) -> Result<(), Status> {
-    let span_status = openshell_otel::ErrorStatusGuard::current();
     validate_guest_init_dropins(dropins).map_err(Status::failed_precondition)?;
 
     // Drop-ins are *executed* in a child shell by run_openshell_init_dropins
@@ -7858,13 +8183,15 @@ fn inject_guest_init_dropins(
     // contract drop-in authors should rely on.
     for dropin in dropins {
         let guest_path = overlay_upper_path(&format!("{GUEST_INIT_DROPIN_DIR}/{}", dropin.name));
-        write_rootfs_image_file(overlay_disk, &guest_path, &dropin.contents).map_err(|err| {
-            Status::internal(format!(
-                "write VM guest init drop-in '{}' failed: {err}",
-                dropin.name
-            ))
-        })?;
-        set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o755).map_err(|err| {
+        batch
+            .write_file(&guest_path, &dropin.contents)
+            .map_err(|err| {
+                Status::internal(format!(
+                    "write VM guest init drop-in '{}' failed: {err}",
+                    dropin.name
+                ))
+            })?;
+        batch.set_file_mode(&guest_path, 0o755).map_err(|err| {
             Status::internal(format!(
                 "set VM guest init drop-in '{}' executable failed: {err}",
                 dropin.name
@@ -7877,8 +8204,7 @@ fn inject_guest_init_dropins(
     // injected — so the guest always fails closed: only names the driver
     // explicitly injected this launch are eligible to run, and a guest
     // image cannot smuggle in extra `init.d` entries.
-    write_guest_init_dropin_manifest(overlay_disk, dropins)?;
-    span_status.finish(Ok(()))
+    write_guest_init_dropin_manifest(batch, dropins)
 }
 
 /// Build the corporate upstream-proxy arguments passed to host control.
@@ -7944,17 +8270,17 @@ fn render_guest_init_dropin_manifest(dropins: &[GuestInitDropin]) -> Vec<u8> {
 
 #[allow(clippy::result_large_err)]
 fn write_guest_init_dropin_manifest(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     dropins: &[GuestInitDropin],
 ) -> Result<(), Status> {
     let guest_path = overlay_upper_path(GUEST_INIT_DROPIN_MANIFEST);
     let contents = render_guest_init_dropin_manifest(dropins);
-    write_rootfs_image_file(overlay_disk, &guest_path, &contents).map_err(|err| {
+    batch.write_file(&guest_path, &contents).map_err(|err| {
         Status::internal(format!(
             "write VM guest init drop-in manifest failed: {err}"
         ))
     })?;
-    set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o644).map_err(|err| {
+    batch.set_file_mode(&guest_path, 0o644).map_err(|err| {
         Status::internal(format!(
             "set VM guest init drop-in manifest mode failed: {err}"
         ))
@@ -8207,21 +8533,31 @@ async fn terminate_sandbox_processes_within(
     process: &mut VmProcess,
     supervisor_grace: Duration,
 ) -> Result<(), std::io::Error> {
-    let supervisor_pid = process.supervisor.id();
-    let supervisor_error = terminate_vm_process_within(&mut process.supervisor, supervisor_grace)
-        .await
-        .inspect(|status| {
-            // An orderly shutdown returns the workload's exit code, which can
-            // be nonzero even after the guest acknowledges termination.
-            if status.signal().is_some() {
-                warn!(
-                    ?supervisor_pid,
-                    %status,
-                    "VM host supervisor was terminated by a signal; guest filesystem flush was not confirmed and recent writes may be lost"
-                );
-            }
-        })
-        .err();
+    if let Some(shared) = process.shared.take() {
+        // The shared supervisor stops the workload as a dedicated one does on
+        // SIGTERM; the VM is killed once it has, or once the grace runs out.
+        stop_shared_route(&shared, &mut process.child, supervisor_grace).await;
+    }
+    let supervisor_error = match process.supervisor.as_mut() {
+        Some(supervisor) => {
+            let supervisor_pid = supervisor.id();
+            terminate_vm_process_within(supervisor, supervisor_grace)
+                .await
+                .inspect(|status| {
+                    // An orderly shutdown returns the workload's exit code, which can
+                    // be nonzero even after the guest acknowledges termination.
+                    if status.signal().is_some() {
+                        warn!(
+                            ?supervisor_pid,
+                            %status,
+                            "VM host supervisor was terminated by a signal; guest filesystem flush was not confirmed and recent writes may be lost"
+                        );
+                    }
+                })
+                .err()
+        }
+        None => None,
+    };
     process.supervisor_liveness.take();
     // The supervisor is gone: stop its Workload API and remove the socket
     // and the binary link.
@@ -8236,6 +8572,54 @@ async fn terminate_sandbox_processes_within(
             "stop supervisor: {supervisor}; stop vm: {vm}"
         ))),
     }
+}
+
+/// What a shared supervisor route's state means for its VM: the component
+/// that ended and why, or `None` while it runs (not in upstream).
+fn shared_route_exit(state: &RouteState) -> Option<(&'static str, String)> {
+    match state {
+        RouteState::Pending | RouteState::Running => None,
+        RouteState::Exited(code) => Some((
+            "workload",
+            format!("workload process exited with status {code}"),
+        )),
+        RouteState::Failed(error) => Some((
+            "shared supervisor",
+            format!("shared supervisor could not run the sandbox: {error}"),
+        )),
+        RouteState::Lost => Some((
+            "shared supervisor",
+            "the shared supervisor process that ran this sandbox exited".to_string(),
+        )),
+    }
+}
+
+/// Withdraw a sandbox from the shared supervisor and wait, up to `grace`,
+/// for the supervisor to let go of it: once it has stopped the workload it
+/// drops the sandbox, which unlinks the control socket, as a dedicated
+/// supervisor exits. Its status is no longer reported once withdrawn, so the
+/// socket is the signal. Dropping the attachment then forgets the route (not
+/// in upstream).
+async fn stop_shared_route(shared: &SharedAttachment, vm: &mut Child, grace: Duration) {
+    const POLL: Duration = Duration::from_millis(100);
+    shared.host.withdraw(&shared.route);
+    let deadline = tokio::time::Instant::now() + grace;
+    while tokio::time::Instant::now() < deadline {
+        if matches!(vm.try_wait(), Ok(Some(_)) | Err(_))
+            || !shared.control_socket.exists()
+            || matches!(
+                shared.host.route_state(&shared.route),
+                RouteState::Exited(_) | RouteState::Failed(_) | RouteState::Lost
+            )
+        {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    warn!(
+        route = %shared.route,
+        "the shared supervisor did not confirm the sandbox stopped in time; guest filesystem flush was not confirmed and recent writes may be lost"
+    );
 }
 
 fn absolute_state_dir(state_dir: &Path) -> Result<PathBuf, String> {
@@ -9646,7 +10030,7 @@ mod tests {
             );
             let invalid_dropin = GuestInitDropin::new("../invalid", Vec::new());
             assert!(
-                inject_guest_init_dropins(Path::new("/unused"), &[invalid_dropin]).is_err(),
+                prepare_guest_overlay(Path::new("/unused"), &[invalid_dropin]).is_err(),
                 "an invalid drop-in should fail after creating its span"
             );
         }
@@ -11283,6 +11667,234 @@ mod tests {
         task.abort();
     }
 
+    /// A driver whose image preparation worker records each run in
+    /// `worker-runs` and answers with `plan`, and a registered sandbox `id`.
+    async fn cached_image_test_driver(
+        root: &Path,
+        bootstrap_image: &str,
+        id: &str,
+        plan: &RuntimeImagePlan,
+    ) -> VmDriver {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.state_dir = root.to_path_buf();
+        driver.config.bootstrap_image = bootstrap_image.to_string();
+        driver.launcher_bin = root.join("worker");
+        let complete =
+            preparation::Message::Complete(Ok(preparation::Output::Images(plan.clone())));
+        fs::write(
+            root.join("images.json"),
+            serde_json::to_vec(&complete).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &driver.launcher_bin,
+            "#!/bin/sh\ncontrol=$(dirname \"$0\")\necho run >> \"$control/worker-runs\"\ncat \"$control/images.json\"\nprintf '\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&driver.launcher_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = sandboxes_root_dir(root).join(id);
+        create_private_dir_all(&state_dir).await.unwrap();
+        driver.registry.lock().await.insert(
+            id.to_string(),
+            SandboxRecord {
+                snapshot: Sandbox {
+                    id: id.to_string(),
+                    ..Default::default()
+                },
+                state_dir,
+                process: None,
+                provisioning_task: None,
+                preparation: None,
+                deleting: false,
+            },
+        );
+        driver
+    }
+
+    fn platform_event_reasons(
+        events: &mut broadcast::Receiver<WatchSandboxesEvent>,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Some(watch_sandboxes_event::Payload::PlatformEvent(value)) = event.payload
+                && let Some(event) = value.event
+            {
+                reasons.push(event.reason);
+            }
+        }
+        reasons
+    }
+
+    #[tokio::test]
+    async fn cached_digest_pinned_image_plan_skips_the_worker_only_on_a_digest_cache_hit() {
+        #[allow(clippy::struct_excessive_bools)]
+        struct Case<'a> {
+            name: &'static str,
+            bootstrap_ref: &'a str,
+            image_ref: &'a str,
+            rootfs_tar: bool,
+            cached: bool,
+            bootstrap_only: bool,
+            /// Answered without the worker.
+            fast: bool,
+        }
+        const DIGEST: &str =
+            "sha256:6c70a5370000000000000000000000000000000000000000000000000000beef";
+        let pinned = format!("registry.example.com/sandbox:1@{DIGEST}");
+        let tag = "registry.example.com/sandbox:1";
+        let other = "registry.example.com/other@sha256:00";
+        let local_pinned = format!("localhost/sandbox@{DIGEST}");
+        let identity = bootstrap_image_cache_identity(DIGEST);
+
+        let hit = Case {
+            name: "bootstrap-only hit",
+            bootstrap_ref: &pinned,
+            image_ref: &pinned,
+            rootfs_tar: false,
+            cached: true,
+            bootstrap_only: true,
+            fast: true,
+        };
+        let cases = [
+            Case {
+                name: "workload is the bootstrap image",
+                bootstrap_only: false,
+                ..hit
+            },
+            Case {
+                name: "cache miss",
+                cached: false,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "tag",
+                bootstrap_ref: tag,
+                image_ref: tag,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "other workload image",
+                image_ref: other,
+                bootstrap_only: false,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "rootfs tar",
+                rootfs_tar: true,
+                bootstrap_only: false,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "no registry host (local engine image)",
+                bootstrap_ref: &local_pinned,
+                image_ref: &local_pinned,
+                fast: false,
+                ..hit
+            },
+            Case {
+                name: "locally built image",
+                bootstrap_ref: "openshell/sandbox-from:1",
+                image_ref: "openshell/sandbox-from:1",
+                fast: false,
+                ..hit
+            },
+            hit,
+        ];
+        for Case {
+            name: case,
+            bootstrap_ref,
+            image_ref,
+            rootfs_tar: tar,
+            cached,
+            bootstrap_only,
+            fast,
+        } in cases
+        {
+            let root = tempfile::tempdir().unwrap();
+            let cached_root = image_cache_rootfs_image(root.path(), &identity);
+            let worker_plan = RuntimeImagePlan {
+                root_disk: root.path().join("from-worker.ext4"),
+                image_disk: None,
+                image_identity: "worker".to_string(),
+                bootstrap_image_identity: "worker".to_string(),
+            };
+            let driver =
+                cached_image_test_driver(root.path(), bootstrap_ref, "sb", &worker_plan).await;
+            if cached {
+                fs::create_dir_all(cached_root.parent().unwrap()).unwrap();
+                fs::write(&cached_root, b"cached bootstrap").unwrap();
+            }
+            let tar_path = root.path().join("rootfs.tar");
+            let mut events = driver.events.subscribe();
+
+            let plan = driver
+                .prepare_images(
+                    "sb",
+                    image_ref,
+                    tar.then_some(tar_path.as_path()),
+                    bootstrap_only,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+
+            let worker_ran = root.path().join("worker-runs").exists();
+            assert_eq!(worker_ran, !fast, "{case}: worker ran");
+            if fast {
+                assert_eq!(plan.root_disk, cached_root, "{case}");
+                assert_eq!(plan.image_disk, None, "{case}");
+                assert_eq!(plan.image_identity, identity, "{case}");
+                assert_eq!(plan.bootstrap_image_identity, identity, "{case}");
+                assert_eq!(
+                    platform_event_reasons(&mut events),
+                    ["Pulling", "CacheHit", "Pulled"],
+                    "{case}: the worker's events"
+                );
+            } else {
+                assert_eq!(plan.root_disk, worker_plan.root_disk, "{case}");
+            }
+            assert!(
+                driver.registry.lock().await["sb"].preparation.is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_digest_pinned_image_plan_keeps_the_worker_path_errors() {
+        const PINNED: &str = "registry.example.com/sandbox@sha256:00";
+        let root = tempfile::tempdir().unwrap();
+        let plan = RuntimeImagePlan {
+            root_disk: root.path().join("unused"),
+            image_disk: None,
+            image_identity: String::new(),
+            bootstrap_image_identity: String::new(),
+        };
+        let driver = cached_image_test_driver(root.path(), PINNED, "sb", &plan).await;
+        let cached_root =
+            image_cache_rootfs_image(root.path(), &bootstrap_image_cache_identity("sha256:00"));
+        fs::create_dir_all(cached_root.parent().unwrap()).unwrap();
+        fs::write(&cached_root, b"cached bootstrap").unwrap();
+
+        let error = driver
+            .prepare_images("missing", PINNED, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Cancelled);
+        driver.registry.lock().await.get_mut("sb").unwrap().deleting = true;
+        let error = driver
+            .prepare_images("sb", PINNED, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Cancelled);
+        assert!(!root.path().join("worker-runs").exists());
+    }
+
     #[tokio::test]
     async fn blocked_worker_does_not_delay_independent_image_and_overlay_requests() {
         let root = tempfile::tempdir().unwrap();
@@ -11757,6 +12369,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         assert_eq!(driver.capabilities().default_image, "openshell/sandbox:dev");
@@ -12020,6 +12633,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
         let sandbox = Sandbox {
             spec: Some(SandboxSpec {
@@ -12057,6 +12671,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
         let sandbox = Sandbox {
             spec: Some(SandboxSpec {
@@ -12088,6 +12703,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
         let sandbox = Sandbox {
             spec: Some(SandboxSpec {
@@ -12120,6 +12736,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         assert_eq!(
@@ -12147,6 +12764,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         assert_eq!(
@@ -12171,6 +12789,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         let error = driver
@@ -12203,6 +12822,57 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shared_supervisor_refuses_settings_it_cannot_apply_per_sandbox() {
+        let shared = VmDriverConfig {
+            shared_supervisor: true,
+            ..VmDriverConfig::default()
+        };
+        assert!(shared.validate_shared_supervisor_config().is_ok());
+
+        let mut with_identity = shared.clone();
+        with_identity.supervisor_identity.enabled = true;
+        let error = with_identity
+            .validate_shared_supervisor_config()
+            .unwrap_err();
+        assert!(error.contains("OPENSHELL_VM_SHARED_SUPERVISOR"), "{error}");
+
+        let mut with_proxy = shared.clone();
+        with_proxy.upstream_proxy.https_proxy = Some("http://proxy.example:3128".to_string());
+        assert!(with_proxy.validate_shared_supervisor_config().is_err());
+
+        let mut with_ca = shared;
+        with_ca.additional_ca_bundle = Some(PathBuf::from("/etc/openshell/extra-ca.pem"));
+        assert!(with_ca.validate_shared_supervisor_config().is_err());
+
+        // Off, the same settings are accepted, as before.
+        let mut dedicated = with_identity;
+        dedicated.shared_supervisor = false;
+        assert!(dedicated.validate_shared_supervisor_config().is_ok());
+    }
+
+    #[test]
+    fn shared_route_exit_ends_the_vm_only_when_supervision_ends() {
+        assert_eq!(shared_route_exit(&RouteState::Pending), None);
+        assert_eq!(shared_route_exit(&RouteState::Running), None);
+        assert_eq!(
+            shared_route_exit(&RouteState::Exited(3)),
+            Some((
+                "workload",
+                "workload process exited with status 3".to_string()
+            ))
+        );
+        assert_eq!(
+            shared_route_exit(&RouteState::Lost).map(|(component, _)| component),
+            Some("shared supervisor")
+        );
+        assert_eq!(
+            shared_route_exit(&RouteState::Failed("boom".to_string()))
+                .map(|(component, _)| component),
+            Some("shared supervisor")
+        );
     }
 
     #[tokio::test]
@@ -13079,6 +13749,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         let state_file = sandbox_state_dir(&driver_state, "sandbox-123").unwrap();
@@ -13109,7 +13780,8 @@ mod tests {
             record.state_dir = retry_state_dir;
             record.process = Some(Arc::new(Mutex::new(VmProcess {
                 child: spawn_exited_child(),
-                supervisor: spawn_exited_child(),
+                supervisor: Some(spawn_exited_child()),
+                shared: None,
                 supervisor_liveness: None,
                 supervisor_identity: None,
                 deleting: false,
@@ -13148,6 +13820,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         let state_dir = sandbox_state_dir(&driver_state, "sandbox-123").unwrap();
@@ -13205,6 +13878,7 @@ mod tests {
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         };
 
         let state_dir = sandbox_state_dir(&driver_state, "sandbox-123").unwrap();
@@ -13709,7 +14383,8 @@ while :; do sleep 0.05; done"#,
 
         let mut process = VmProcess {
             child: spawn_exited_child(),
-            supervisor,
+            supervisor: Some(supervisor),
+            shared: None,
             supervisor_liveness: Some(fs::File::from(write_end)),
             supervisor_identity: None,
             deleting: false,
@@ -13791,7 +14466,8 @@ while :; do sleep 0.05; done"#,
 
         let mut process = VmProcess {
             child: spawn_exited_child(),
-            supervisor,
+            supervisor: Some(supervisor),
+            shared: None,
             supervisor_liveness: Some(fs::File::from(write_end)),
             supervisor_identity: None,
             deleting: false,
@@ -13808,7 +14484,13 @@ while :; do sleep 0.05; done"#,
             "the supervisor must get its full grace before the kill: {elapsed:?}"
         );
         assert!(
-            process.supervisor.try_wait().unwrap().is_some(),
+            process
+                .supervisor
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some(),
             "the supervisor is gone once the grace has expired"
         );
         assert!(process.supervisor_liveness.is_none());
@@ -13843,7 +14525,8 @@ while :; do sleep 0.05; done"#,
         };
         let process = Arc::new(Mutex::new(VmProcess {
             child,
-            supervisor: spawn_exited_child(),
+            supervisor: Some(spawn_exited_child()),
+            shared: None,
             supervisor_liveness: None,
             supervisor_identity: None,
             deleting: false,
@@ -13882,7 +14565,8 @@ while :; do sleep 0.05; done"#,
     ) -> Arc<Mutex<VmProcess>> {
         let process = Arc::new(Mutex::new(VmProcess {
             child: spawn_running_child(),
-            supervisor: spawn_running_child(),
+            supervisor: Some(spawn_running_child()),
+            shared: None,
             supervisor_liveness: None,
             supervisor_identity: None,
             deleting: false,
@@ -13969,7 +14653,15 @@ while :; do sleep 0.05; done"#,
         {
             let mut process = process.lock().await;
             assert!(process.deleting);
-            assert!(process.supervisor.try_wait().unwrap().is_some());
+            assert!(
+                process
+                    .supervisor
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_some()
+            );
             assert!(process.child.try_wait().unwrap().is_some());
         }
         for marker in [SANDBOX_STOPPED_FILE, MAIN_PROCESS_EXITED_FILE] {
@@ -14110,6 +14802,7 @@ while :; do sleep 0.05; done"#,
             lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         }
     }
 
@@ -14458,6 +15151,7 @@ while :; do sleep 0.05; done"#,
             lifecycle_extensions: Arc::new(extensions),
             shutdown: new_shutdown_state(),
             supervisor_identity: None,
+            shared_supervisor: Arc::default(),
         }
     }
 
