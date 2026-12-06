@@ -48,22 +48,37 @@ The guest has no network device.
 ## The vendored driver
 
 `vendor/openshell` holds one crate: OpenShell's VM driver (`openshell-driver-vm`), taken from
-NVIDIA/OpenShell `main` at commit `f16795b` (after `v0.1.9`; not a release; pinned in [`driver/UPSTREAM.env`](driver/UPSTREAM.env)) and
-trimmed. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
-and friends) are **git dependencies on the same commit**, not copies, so building needs
-network access to GitHub. The changes from upstream are listed in
+the `main` branch of the fork [mr-miles/OpenShell](https://github.com/mr-miles/OpenShell) (re-synced
+at `594e6df`, which includes release `v0.1.11`) and trimmed. The fork's `main` mirrors upstream
+`main`. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core` and
+friends) are **git dependencies**, not copies, so building needs network access to GitHub.
+
+This repository's `main` **floats** on the head of the fork's `main`: the git dependencies
+name `branch = "main"`, and [`driver/UPSTREAM.env`](driver/UPSTREAM.env) has
+`OPENSHELL_BRANCH=main`. `Cargo.lock` records the commit they resolved to; `mise run
+driver:float` moves it to the current head, and CI (`driver:ci`) and release builds run it
+first, so they always build against the head. The host supervisor and guest sandbox binaries
+the driver embeds are built from that same resolved commit (`driver/resolved-commit.sh`), and
+a release records it in `openshell-commit.txt`. A pin on a specific release or patched branch
+belongs on a trial branch: there, `OPENSHELL_COMMIT` is set instead and every dependency has
+`rev = "<commit>"`. `mise run driver:check-pin` fails if `vendor/openshell/Cargo.toml` and
+`driver/UPSTREAM.env` disagree.
+
+Floating means a change on the fork's `main` reaches this repository's CI without a commit
+here. If that change touches the driver crate, the vendored copy may need re-syncing (below)
+before CI passes again. The changes from upstream are listed in
 [its README](vendor/openshell/crates/openshell-driver-vm/README.md): image `ENV` and
 `WORKDIR`, `OPENSHELL_VM_LAUNCHER_BIN`, image sources ([Image sources](#image-sources)), and the removal of everything Firecracker does not
-use. The host supervisor and guest sandbox binaries the driver embeds are built from the same
-pinned commit when a release is made. `mise run driver:check-pin` fails if the revision in
-`vendor/openshell/Cargo.toml` and the one in `driver/UPSTREAM.env` differ.
+use.
 
 ### Compatibility
 
 The supervisor protocol is not stable across OpenShell revisions, so the gateway must come
-from a revision compatible with the one in `driver/UPSTREAM.env`, currently `main`
-at `f16795b`, which is not a release: build the gateway from that commit. Released gateways,
-`v0.1.9` included, have not been checked against it. `install.sh` prints
+from a revision compatible with the one the driver was built from: the fork's `main` at the
+commit in the release's `openshell-commit.txt`, which is not a release. Build the gateway from
+that commit. The nearest release, `v0.1.11`, has the same driver crate as `594e6df` but has not
+been checked as a gateway for it; older ones, `v0.1.10` included, have not been checked either.
+`install.sh` prints
 the commit the installed driver was built from and the gateway's reported version, and leaves
 the comparison to you.
 
@@ -76,8 +91,9 @@ the pin. The package records the revision in `openshell-runtime-commit.txt`, and
 warns when it installs such a build. The change must stay protocol-compatible with the pin:
 base it on the pinned commit. This is for testing only; never tag a release with it set.
 
-**Trying another OpenShell version.** [`driver/update-pin.sh`](driver/update-pin.sh) moves the
-pin to a release tag and edits all three places it lives (`driver/UPSTREAM.env`, the `rev`s in
+**Trying another OpenShell version** (on a trial branch; `main` floats).
+[`driver/update-pin.sh`](driver/update-pin.sh) pins a release tag of NVIDIA/OpenShell (the fork
+has no tags, so pin a fork commit by hand) and edits all three places it lives (`driver/UPSTREAM.env`, the `rev`s in
 `vendor/openshell/Cargo.toml`, and `Cargo.lock`), then type-checks the driver against it and
 summarises what changed upstream in the driver crate:
 
