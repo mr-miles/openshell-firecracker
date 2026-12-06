@@ -188,6 +188,7 @@ fn driver(root: &Path) -> VmDriver {
         lifecycle_extensions: Arc::new(LifecycleExtensionRegistry::new()),
         shutdown: new_shutdown_state(),
         supervisor_identity: None,
+        shared_supervisor: Arc::default(),
     }
 }
 
