@@ -74,6 +74,14 @@ Changes from upstream:
   worker. Adapted here: no mount manifest is written (bind mounts are refused), and the
   worker is skipped only for a name with a registry host, since those never consult a local
   engine (see Image sources), so no engine is probed.
+- **Library entry point and sandbox views.** `src/main.rs` is compiled into the library as the
+  `cli` module, at its upstream path, and runs as `cli::run(args, extras)`, so a crate built on
+  this one can run the same driver with services of its own beside it (`ExtraService`). The
+  binary is `src/bin/openshell-driver-vm.rs`. `extern crate self` keeps upstream's
+  `openshell_driver_vm::` paths in it unchanged. `VmDriver::sandbox_views` gives such a service a
+  read-only view of each sandbox: id, name, workspace, state, state directory and launcher pid.
+  Both are backend-agnostic. The plugin's `crates/openshell-driver-firecracker` is built this
+  way; `openshell-driver-vm` is `run` with no extras.
 - **Removed.** libkrun and its embedded runtime, QEMU, GPU passthrough and `openshell-vfio`,
   virtiofs bind mounts, and the backend negotiation in the lifecycle extension API. A
   sandbox that asks for a GPU or bind mounts is rejected. Also the launched mode upstream

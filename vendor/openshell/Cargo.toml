@@ -3,7 +3,9 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/openshell-driver-vm"]
+# The plugin's Firecracker driver builds on the vendored crate and lives outside vendor/;
+# it is a member so the two share this lockfile.
+members = ["crates/openshell-driver-vm", "../../crates/openshell-driver-firecracker"]
 
 [workspace.package]
 version = "0.0.0"
@@ -14,9 +16,10 @@ repository = "https://github.com/NVIDIA/OpenShell"
 
 [workspace.dependencies]
 # Product backend selection. Consumer crates inherit this choice.
-# The rest of OpenShell, from the revision driver/UPSTREAM.env names (keep the two in sync:
-# `mise run driver:check-pin` checks). The host supervisor and guest binaries the driver
-# embeds are built from that revision too.
+# The rest of OpenShell, from the branch or revision driver/UPSTREAM.env names (keep the two
+# in sync: `mise run driver:check-pin` checks). On a branch, Cargo.lock records the commit;
+# `mise run driver:float` moves it to the branch head, and CI and releases do so first. The
+# host supervisor and guest binaries the driver embeds are built from that commit too.
 openshell-core = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796", default-features = false }
 openshell-isolation-interface = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
 openshell-sandbox-backend = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }

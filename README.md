@@ -23,7 +23,7 @@ a SPIRE agent ([Supervisor identity](#supervisor-identity)).
 ## How it works
 
 ```
- openshell-gateway ──gRPC over Unix socket──▶ openshell-driver-vm   (vendored; external service)
+ openshell-gateway ──gRPC over Unix socket──▶ openshell-driver-firecracker   (external service)
                                                   │ for every VM: run the launcher
                                                   ▼
                                         openshell-firecracker-launcher   (this plugin)
@@ -32,6 +32,11 @@ a SPIRE agent ([Supervisor identity](#supervisor-identity)).
  host supervisor ◀──── bridge ◀──── Firecracker ◀──vsock── guest (openshell-sandbox)
 ```
 
+- The driver (`openshell-driver-firecracker`, in `crates/`) is OpenShell's VM driver, vendored
+  in `vendor/openshell` and used as a library, plus what only Firecracker has: so far the
+  [sandbox metrics](#sandbox-metrics) endpoint. The vendored part keeps to what any VM backend
+  needs; Firecracker-specific code goes in `crates/openshell-driver-firecracker` or the
+  launcher.
 - The driver does the control-plane work: images, overlays, Stop/Start generations, launch
   authentication, the host supervisor, policy. It boots no VMM itself.
 - For each VM, and for image preparation, it runs its launcher with `--internal-run-vm`
@@ -55,12 +60,16 @@ perf changes of ai-openshell/openshell#6056 and #6057 (fewer `debugfs` runs, has
 processes per launch), and the shared supervisor host over Unix sockets that the driver's
 [shared supervisor](#shared-supervisor) needs. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
 and friends) are **git dependencies on the same commit**, not copies, so building needs
-network access to GitHub. The changes from upstream are listed in
+network access to GitHub. Unlike `main`, which floats on the fork's `main` (`branch = "main"`), this trial
+branch pins every dependency with `rev`. The changes from upstream are listed in
 [its README](vendor/openshell/crates/openshell-driver-vm/README.md): image `ENV` and
 `WORKDIR`, `OPENSHELL_VM_LAUNCHER_BIN`, image sources ([Image sources](#image-sources)), and the removal of everything Firecracker does not
-use. The host supervisor and guest sandbox binaries the driver embeds are built from the same
-pinned commit when a release is made. `mise run driver:check-pin` fails if the revision in
-`vendor/openshell/Cargo.toml` and the one in `driver/UPSTREAM.env` differ.
+use.
+
+The binary is not the vendored crate's own `openshell-driver-vm` but
+`crates/openshell-driver-firecracker`, which runs it through `openshell_driver_vm::cli::run`
+with services of its own beside it. That crate is a member of the vendored workspace
+(outside `vendor/`), so both share one lockfile and one set of OpenShell pins.
 
 ### Compatibility
 
@@ -81,8 +90,9 @@ the pin. The package records the revision in `openshell-runtime-commit.txt`, and
 warns when it installs such a build. The change must stay protocol-compatible with the pin:
 base it on the pinned commit. This is for testing only; never tag a release with it set.
 
-**Trying another OpenShell version.** [`driver/update-pin.sh`](driver/update-pin.sh) moves the
-pin to a release tag and edits all three places it lives (`driver/UPSTREAM.env`, the `rev`s in
+**Trying another OpenShell version** (on a trial branch; `main` floats).
+[`driver/update-pin.sh`](driver/update-pin.sh) pins a release tag of NVIDIA/OpenShell (the fork
+has no tags, so pin a fork commit by hand) and edits all three places it lives (`driver/UPSTREAM.env`, the `rev`s in
 `vendor/openshell/Cargo.toml`, and `Cargo.lock`), then type-checks the driver against it and
 summarises what changed upstream in the driver crate:
 
@@ -100,6 +110,11 @@ file: base is upstream at the old pin, ours is `vendor/openshell`, theirs is ups
 new one (`git merge-file`). That is how the fork was moved from `8d0797a` to `v0.1.7`, which
 added fields to `SupervisorAuthBundle` and `DriverTracingConfig` and fixed guest directory
 permissions under a private umask.
+
+The fork compiles upstream's `src/main.rs` into the library as the `cli` module (so
+`openshell-driver-firecracker` can run the same driver through `cli::run`), at its upstream
+path, so its changes merge like any other file's. The binary's entry point is
+`src/bin/openshell-driver-vm.rs`, a three-line wrapper with no upstream counterpart.
 
 ### Version
 
@@ -343,7 +358,8 @@ a release.
     /usr/local/libexec/openshell-firecracker/openshell-firecracker-launcher
   ```
 
-- **The driver** (`vendor/openshell`). Checking it needs only Rust (`mise run driver:ci`).
+- **The driver** (`crates/openshell-driver-firecracker` on `vendor/openshell`). Checking it
+  needs only Rust (`mise run driver:ci`).
   Building a release driver also stages the runtime it embeds: the host supervisor, guest
   sandbox and guest init, built from the OpenShell commit in `driver/UPSTREAM.env` with that
   commit's own bundling script, plus umoci. That needs `mise`, `git`, `zstd` and `curl`; it
@@ -352,9 +368,9 @@ a release.
 
   ```shell
   mise run driver:package
-  tar -xzf dist/openshell-driver-vm-$(uname -m)-linux.tar.gz -C dist
-  sudo install -D dist/openshell-driver-vm \
-    /usr/local/libexec/openshell-firecracker/openshell-driver-vm
+  tar -xzf dist/openshell-driver-firecracker-$(uname -m)-linux.tar.gz -C dist
+  sudo install -D dist/openshell-driver-firecracker \
+    /usr/local/libexec/openshell-firecracker/openshell-driver-firecracker
   ```
 
   Use this driver, not OpenShell's packaged `openshell-driver-vm`: that one cannot run the
@@ -452,6 +468,10 @@ sets when unused image disks are removed; see [Image cache cleanup](#image-cache
 The driver's `OPENSHELL_VM_LOCAL_IMAGE_SOURCE` (default `auto`) and
 `OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET` choose where image names without a registry host
 come from; see [Image sources](#image-sources).
+The driver's `OPENSHELL_VM_FIRECRACKER_METRICS_BIND` (a loopback address; unset is off)
+serves sandbox metrics, and its `OPENSHELL_VM_FIRECRACKER_CGROUPS` (`on` or `off`, default `on`)
+measures them from a cgroup per VM; see [Sandbox metrics](#sandbox-metrics) and
+[VM cgroups](#vm-cgroups).
 
 The driver itself needs `OPENSHELL_GRPC_ENDPOINT` (required), `OPENSHELL_VM_TLS_CA` for an
 `https://` endpoint, `OPENSHELL_VM_DRIVER_STATE_DIR`, at least one of
@@ -794,6 +814,68 @@ Limits:
 - Its logs and token are under `<state dir>/shared-supervisor/`: `supervisor.log`,
   `supervisor.err.log` and `token`.
 
+## Sandbox metrics
+
+The driver can serve every sandbox's CPU, memory, disk and vsock figures, for the OpenShell
+WebUI or other local tools. It is off by default. Set a loopback address in the driver's
+environment (`firecracker-driver.env`) and restart the driver:
+
+```shell
+OPENSHELL_VM_FIRECRACKER_METRICS_BIND=127.0.0.1:9620
+```
+
+The endpoint has no authentication, so the driver refuses any address that is not loopback,
+and answers only requests whose `Host` is a loopback name (so a web page cannot read it
+through DNS rebinding). `GET /v1/sandboxes/metrics` is a stream of server-sent events, each
+holding every sandbox the driver knows about, running or not. The driver takes readings every
+2 seconds while at least one client is connected, and none otherwise; a client that connects
+after a pause gets its first event once a fresh reading is taken.
+
+```shell
+curl -N http://127.0.0.1:9620/v1/sandboxes/metrics
+```
+
+```text
+event: metrics
+data: {"sampled_at_ms":1765000000000,"sandboxes":[{"id":"6a1f…","name":"demo","workspace":"default","state":"running","accounting":"cgroup","vcpus":2,"cpu_percent":12.5,"memory_bytes":734003200,"memory_limit_bytes":2147483648,"disk_allocated_bytes":1288490188,"disk_size_bytes":4294967296,"block_read_bytes":52428800,"block_write_bytes":10485760,"vsock_rx_bytes":5242880,"vsock_tx_bytes":1048576,"uptime_secs":3600}]}
+```
+
+Everything is measured on the host; nothing runs in the guest for it:
+
+| Field | Meaning |
+|---|---|
+| `state` | `running` while the VM's launcher runs, else `stopped`, `deleting`, or why it is not running (`Starting`, `ProcessExited`, ...). Whether the workload is ready is the gateway's to say |
+| `accounting` | Where CPU and memory came from: `cgroup` (the VM's own cgroup, the default, below) or `processes` (its launcher's process tree in `/proc`, with VM cgroups off). Absent, with no CPU or memory, when the VM could not be measured the configured way |
+| `cpu_percent` | CPU used by the VM (launcher, jail and Firecracker) since the previous reading, as a percentage of one host core (as `docker stats` reports it). Absent on a VM's first reading and after a pause in readings |
+| `memory_bytes`, `memory_limit_bytes` | The VM's anonymous memory (`cgroup`) or resident memory (`processes`), mostly the guest memory it has touched, and the VM's configured memory. Page cache from disk I/O is not counted |
+| `disk_allocated_bytes`, `disk_size_bytes` | The writable overlay disk: host space allocated to it, and its size. Space the guest frees stays allocated until it is discarded, so this is the host's cost, not how full the guest's disk is. Reported for stopped sandboxes too |
+| `block_read_bytes`, `block_write_bytes` | Bytes the VM read from and wrote to host block devices. `cgroup` accounting only |
+| `vsock_rx_bytes`, `vsock_tx_bytes` | Bytes to and from the guest since the VM started. The guest has no network device: everything it sends or receives crosses the launcher's vsock bridge, which counts it. That is the workload's connections and OpenShell's own traffic with the guest (supervisor session, exec), with TLS overhead |
+| `vcpus`, `uptime_secs` | The VM's vCPUs and time since its launcher started |
+
+A figure that cannot be measured at that moment (a stopped VM's CPU, for instance) is left
+out. Process counts are not reported: only the guest knows them.
+
+### VM cgroups
+
+Each sandbox VM gets a cgroup of its own, and CPU, memory and block I/O come from the
+kernel's accounting for it. This is `OPENSHELL_VM_FIRECRACKER_CGROUPS=on`, the default, and it
+assumes the driver's cgroup is delegated to it: `Delegate=yes` in the driver's systemd unit,
+as in the example unit. The driver moves itself into `driver/` under its service cgroup and
+creates `vms/`; each launcher creates `vms/<sandbox id>` and joins it before starting the VM,
+so the jail and Firecracker are in it too. Nothing is limited: the cgroups only measure. The
+driver removes a VM's cgroup once it is empty.
+
+If the cgroup is not delegated, setting up fails: the driver logs a warning saying why, and
+the metrics have no CPU, memory or block I/O figures. There is no fallback to `/proc`, and a VM
+whose launcher could not join its cgroup has no such figures either. To measure from `/proc`
+instead (`accounting: processes`, no block I/O), set `OPENSHELL_VM_FIRECRACKER_CGROUPS=off`.
+VM cgroups are set up only when the metrics endpoint is on.
+
+Each launcher keeps a file in its sandbox's state directory (`firecracker-stats.json`) with
+its vsock byte counts, the VM's size and its cgroup. The driver ignores a file from an earlier
+launch, and one not rewritten for 10 seconds.
+
 ## What does not work
 
 - No virtiofs bind mounts and no GPU passthrough on Firecracker. A sandbox that asks for
@@ -829,6 +911,9 @@ Limits:
   `OPENSHELL_VM_MAX_OVERLAY_DISK_MIB`. Put only what all sandbox users may see in the files
   root, and keep the maximum within the host's free space: overlays are sparse, so the host
   disk fills only as guests write, but it can fill.
+- The sandbox metrics endpoint, when enabled, has no authentication: any local user or
+  process that can reach the loopback port sees every sandbox's name, workspace and resource
+  use. It is off unless `OPENSHELL_VM_FIRECRACKER_METRICS_BIND` is set.
 
 ## Verification status
 
@@ -839,6 +924,7 @@ Limits:
 | Vendored driver | **Not booted.** The end-to-end result above was with OpenShell's v0.1.6 driver plus a launcher-override patch, before the driver was vendored. The vendored driver (`v0.1.7`, with `ENV`/`WORKDIR` and the removals) passes its unit tests and builds, but has not run a sandbox. The release packaging (`driver:package`, `driver/stage-runtime.sh`) has not been run end to end either: only its source fetch and umoci download were checked |
 | Supervisor identity | Unit tests, including one that starts a stand-in supervisor from the hard link and has it fetch, verify and validate a JWT-SVID over the socket with the `spiffe` client the real supervisor uses, and a driver smoke test of the JWKS endpoints. Not run with a real supervisor or token service |
 | Image cache cleanup | Unit tests of the cleanup rules (`image_cache_gc.rs`), compiled and run on their own. The driver hooks (start, stop, delete, startup) are checked only by the driver's unit tests in CI. Not run against a real state directory |
+| Sandbox metrics | Unit tests of the `/proc` and cgroup parsing, the cgroup layout (against plain directories, not cgroupfs), the sampler (cgroup or `/proc`, CPU between readings, stale or foreign launcher files ignored), on-demand sampling and the SSE stream with its loopback and `Host` checks, and the launcher's byte counting, cgroup join and stats file. Not run against a real VM or a real delegated cgroup |
 | Not checked on that host | The sub-uid isolation path (`OPENSHELL_VM_FIRECRACKER_SUBUIDS`), the AppArmor profile in `install.sh`, the guest clock, long-running or concurrent sandboxes, image `ENV`/`WORKDIR` in a real guest, and OpenShell's conformance suite (`tests/suites/conformance` in the OpenShell repository), which is what would show parity with other drivers |
 | Other hosts | One Ubuntu-style x86_64 host only; no arm64 |
 

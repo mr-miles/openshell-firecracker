@@ -9,6 +9,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# src/main.rs is a library module here, not a binary (see [[bin]] below).
+autobins = false
 
 [lib]
 name = "openshell_driver_vm"
@@ -16,7 +18,8 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "openshell-driver-vm"
-path = "src/main.rs"
+# Not src/main.rs: that file keeps its upstream path but is the library's `cli` module.
+path = "src/bin/openshell-driver-vm.rs"
 required-features = ["compute-driver"]
 
 [[bin]]

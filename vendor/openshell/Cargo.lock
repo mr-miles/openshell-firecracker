@@ -2570,6 +2570,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "openshell-driver-firecracker"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "clap",
+ "futures",
+ "miette",
+ "openshell-driver-vm",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "openshell-driver-vm"
 version = "0.0.0"
 dependencies = [

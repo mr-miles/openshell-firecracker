@@ -1333,6 +1333,51 @@ struct VmProcess {
     deleting: bool,
 }
 
+/// A read-only view of one sandbox the driver knows about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxView {
+    pub id: String,
+    pub name: String,
+    pub workspace: String,
+    /// `running` while its VM launcher runs, else `stopped`, `deleting`, or
+    /// the reason of its latest condition (`Starting`, `ProcessExited`, ...).
+    /// Readiness of the workload itself is the gateway's to report.
+    pub state: String,
+    /// The sandbox's directory under the driver's state directory.
+    pub state_dir: PathBuf,
+    /// The VM launcher's process id while one is running.
+    pub launcher_pid: Option<u32>,
+}
+
+impl SandboxView {
+    fn new(
+        snapshot: &Sandbox,
+        state_dir: PathBuf,
+        launcher_pid: Option<u32>,
+        deleting: bool,
+    ) -> Self {
+        let condition = snapshot
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.first());
+        let state = match condition {
+            _ if deleting => "deleting".to_string(),
+            Some(c) if c.r#type == "Stopped" && c.status == "True" => "stopped".to_string(),
+            _ if launcher_pid.is_some() => "running".to_string(),
+            Some(c) if !c.reason.is_empty() => c.reason.clone(),
+            _ => "unknown".to_string(),
+        };
+        Self {
+            id: snapshot.id.clone(),
+            name: snapshot.name.clone(),
+            workspace: snapshot.workspace.clone(),
+            state,
+            state_dir,
+            launcher_pid,
+        }
+    }
+}
+
 struct SandboxRecord {
     snapshot: Sandbox,
     state_dir: PathBuf,
@@ -3020,6 +3065,41 @@ impl VmDriver {
         } else {
             Err(Status::unavailable("vm driver is shutting down"))
         }
+    }
+
+    /// What the driver knows about each sandbox right now.
+    ///
+    /// For read-only observers such as a metrics endpoint. Taking the views
+    /// holds the registry briefly and changes nothing.
+    pub async fn sandbox_views(&self) -> Vec<SandboxView> {
+        let records: Vec<_> = {
+            let registry = self.registry.lock().await;
+            registry
+                .values()
+                .map(|record| {
+                    (
+                        record.snapshot.clone(),
+                        record.state_dir.clone(),
+                        record.process.clone(),
+                        record.deleting,
+                    )
+                })
+                .collect()
+        };
+        let mut views = Vec::with_capacity(records.len());
+        for (snapshot, state_dir, process, deleting) in records {
+            let launcher_pid = match process {
+                Some(process) => process.lock().await.child.id(),
+                None => None,
+            };
+            views.push(SandboxView::new(
+                &snapshot,
+                state_dir,
+                launcher_pid,
+                deleting,
+            ));
+        }
+        views
     }
 
     /// Stop every running VM in order before the driver exits, so that a
@@ -15654,6 +15734,68 @@ while :; do sleep 0.05; done"#,
             },
         );
         state_dir
+    }
+
+    #[test]
+    fn a_sandbox_view_names_its_state_from_the_process_and_condition() {
+        let sandbox = Sandbox {
+            id: "sb-1".to_string(),
+            name: "demo".to_string(),
+            workspace: "team".to_string(),
+            ..Default::default()
+        };
+        let state = |condition, launcher_pid, deleting| {
+            SandboxView::new(
+                &sandbox_snapshot(&sandbox, condition, false),
+                PathBuf::from("/state/sb-1"),
+                launcher_pid,
+                deleting,
+            )
+            .state
+        };
+        // The driver never reports Ready itself; a live launcher means running.
+        assert_eq!(state(provisioning_condition(), Some(7), false), "running");
+        assert_eq!(state(provisioning_condition(), None, false), "Starting");
+        assert_eq!(state(stopped_condition(), None, false), "stopped");
+        assert_eq!(
+            state(error_condition("ProcessExited", "exited"), None, false),
+            "ProcessExited"
+        );
+        assert_eq!(state(provisioning_condition(), Some(7), true), "deleting");
+
+        let view = SandboxView::new(
+            &sandbox_snapshot(&sandbox, provisioning_condition(), false),
+            PathBuf::from("/state/sb-1"),
+            Some(7),
+            false,
+        );
+        assert_eq!(
+            (
+                view.id.as_str(),
+                view.name.as_str(),
+                view.workspace.as_str()
+            ),
+            ("sb-1", "demo", "team")
+        );
+        assert_eq!(view.state_dir, PathBuf::from("/state/sb-1"));
+        assert_eq!(view.launcher_pid, Some(7));
+    }
+
+    #[tokio::test]
+    async fn sandbox_views_cover_every_registered_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = resolution_test_driver(dir.path());
+        let first = insert_named_record(&driver, "id-1", "demo", "team").await;
+        insert_named_record(&driver, "id-2", "demo", "other").await;
+
+        let mut views = driver.sandbox_views().await;
+        views.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<_> = views.iter().map(|view| view.id.as_str()).collect();
+        assert_eq!(ids, ["id-1", "id-2"]);
+        assert_eq!(views[0].workspace, "team");
+        assert_eq!(views[0].state_dir, first);
+        assert_eq!(views[0].launcher_pid, None, "no process is registered");
+        assert_eq!(views[0].state, "unknown", "a record without a condition");
     }
 
     fn resolution_test_driver(state_dir: &Path) -> VmDriver {

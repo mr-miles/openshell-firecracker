@@ -1,41 +1,73 @@
-# The VM driver: OpenShell's openshell-driver-vm, vendored in vendor/openshell and trimmed
-# to what the Firecracker launcher needs (see
-# vendor/openshell/crates/openshell-driver-vm/README.md). Only that crate is vendored; the
-# other OpenShell crates it uses are git dependencies on the pinned commit.
+# The driver: openshell-driver-firecracker (crates/openshell-driver-firecracker), built on
+# OpenShell's openshell-driver-vm, which is vendored in vendor/openshell and trimmed to what
+# the Firecracker launcher needs (see vendor/openshell/crates/openshell-driver-vm/README.md).
+# Only that crate is vendored; the other OpenShell crates it uses are git dependencies on
+# the pinned commit. Both crates build in the vendored workspace and share its lockfile.
 #
 # Checks (driver:ci) need only a Rust toolchain. Building a release driver also needs
 # the runtime artifacts it embeds (driver:stage): the host supervisor and guest
 # sandbox, built from the OpenShell revision in driver/UPSTREAM.env, and umoci.
 
 ["driver:check-pin"]
-description = "Check that the git revision in vendor/openshell/Cargo.toml is the commit in driver/UPSTREAM.env"
+description = "Check that the OpenShell git dependencies in vendor/openshell/Cargo.toml use the branch or commit in driver/UPSTREAM.env"
 run = '''
 set -eu
 . driver/UPSTREAM.env
-revs="$(grep -o 'rev = "[0-9a-f]*"' vendor/openshell/Cargo.toml | sort -u)"
-test "$revs" = "rev = \"$OPENSHELL_COMMIT\"" \
-  || { echo "vendor/openshell/Cargo.toml pins: $revs; driver/UPSTREAM.env pins: $OPENSHELL_COMMIT" >&2; exit 1; }
-echo "pin ok: $OPENSHELL_COMMIT"
+toml=vendor/openshell/Cargo.toml
+if [ -n "${OPENSHELL_BRANCH:-}" ] && [ -z "${OPENSHELL_COMMIT:-}" ]; then
+  want="branch = \"$OPENSHELL_BRANCH\""
+elif [ -n "${OPENSHELL_COMMIT:-}" ] && [ -z "${OPENSHELL_BRANCH:-}" ]; then
+  want="rev = \"$OPENSHELL_COMMIT\""
+else
+  echo "driver/UPSTREAM.env: set exactly one of OPENSHELL_BRANCH and OPENSHELL_COMMIT" >&2
+  exit 1
+fi
+deps="$(grep 'git = "' "$toml")"
+wrong="$(printf '%s\n' "$deps" | grep -vF "git = \"$OPENSHELL_REPO\"" || true)
+$(printf '%s\n' "$deps" | grep -vF "$want" || true)"
+if [ -n "$(printf '%s' "$wrong" | tr -d '[:space:]')" ]; then
+  echo "$toml: every OpenShell git dependency must be from $OPENSHELL_REPO with $want; these are not:" >&2
+  printf '%s\n' "$wrong" | grep . >&2
+  exit 1
+fi
+echo "pin ok: $OPENSHELL_REPO $want, Cargo.lock at $(bash driver/resolved-commit.sh)"
+'''
+
+["driver:float"]
+description = "Move Cargo.lock's OpenShell git dependencies to the head of OPENSHELL_BRANCH (nothing to do on a pinned commit)"
+run = '''
+set -eu
+. driver/UPSTREAM.env
+if [ -z "${OPENSHELL_BRANCH:-}" ]; then
+  echo "pinned to ${OPENSHELL_COMMIT}: nothing to float"
+  exit 0
+fi
+# Updating one package from a git source updates every package from it.
+cargo update --manifest-path vendor/openshell/Cargo.toml -p openshell-core
+echo "floating on $OPENSHELL_BRANCH: $(bash driver/resolved-commit.sh)"
 '''
 
 ["driver:format:check"]
-description = "Check the vendored driver's formatting"
-run = "cd vendor/openshell && cargo fmt -p openshell-driver-vm -- --check"
+description = "Check the formatting of the vendored driver and the Firecracker driver"
+run = "cd vendor/openshell && cargo fmt -p openshell-driver-vm -p openshell-driver-firecracker -- --check"
 
 ["driver:lint"]
-description = "Lint the vendored driver with Clippy (deny warnings)"
-run = "cd vendor/openshell && cargo clippy -p openshell-driver-vm --all-targets -- -D warnings"
+description = "Lint the vendored driver and the Firecracker driver with Clippy (deny warnings)"
+depends = ["driver:float"]
+run = "cd vendor/openshell && cargo clippy -p openshell-driver-vm -p openshell-driver-firecracker --all-targets -- -D warnings"
 
 ["driver:test"]
-description = "Run the vendored driver's tests (no KVM needed)"
-run = "cd vendor/openshell && cargo test -p openshell-driver-vm"
+description = "Run the tests of the vendored driver and the Firecracker driver (no KVM needed)"
+depends = ["driver:float"]
+run = "cd vendor/openshell && cargo test -p openshell-driver-vm -p openshell-driver-firecracker"
 
 ["driver:ci"]
-description = "Everything CI checks for the vendored driver: pin, format, lint, test"
+description = "Everything CI checks for the drivers: pin, format, lint, test (after floating to the branch head)"
 depends = ["driver:check-pin", "driver:format:check", "driver:lint", "driver:test"]
 
 ["driver:stage"]
 description = "Build the host supervisor and guest binaries, fetch umoci, into OPENSHELL_VM_RUNTIME_COMPRESSED_DIR"
+depends = ["driver:float"]
 run = '''
 set -eu
 # Run from this repo's root so only our mise.toml (Rust) applies, plus the two tools
@@ -57,7 +89,7 @@ dir="${OPENSHELL_DIR:-$PWD/openshell}"
 # tag being built, else a development version derived from the latest tag).
 OPENSHELL_DRIVER_VERSION="$(bash driver/version.sh)" \
 OPENSHELL_VM_RUNTIME_COMPRESSED_DIR="${OPENSHELL_VM_RUNTIME_COMPRESSED_DIR:-$dir/target/vm-runtime-compressed}" \
-  cargo build --release --manifest-path vendor/openshell/Cargo.toml -p openshell-driver-vm --bin openshell-driver-vm
+  cargo build --release --manifest-path vendor/openshell/Cargo.toml -p openshell-driver-firecracker --bin openshell-driver-firecracker
 '''
 
 ["driver:package"]
@@ -66,11 +98,12 @@ depends = ["driver:build"]
 run = '''
 set -eu
 mkdir -p dist
-tar -czf "dist/openshell-driver-vm-$(uname -m)-linux.tar.gz" \
-  -C "${CARGO_TARGET_DIR:-vendor/openshell/target}/release" openshell-driver-vm
+tar -czf "dist/openshell-driver-firecracker-$(uname -m)-linux.tar.gz" \
+  -C "${CARGO_TARGET_DIR:-vendor/openshell/target}/release" openshell-driver-firecracker
 # install.sh reads this to tell the operator which OpenShell revision to match.
 . driver/UPSTREAM.env
-printf '%s\n' "$OPENSHELL_COMMIT" > dist/openshell-commit.txt
+# The commit the build resolved, also when floating on a branch.
+bash driver/resolved-commit.sh > dist/openshell-commit.txt
 # A runtime built from another revision (see driver/stage-runtime.sh) records it too.
 if [ -n "${OPENSHELL_RUNTIME_COMMIT:-}" ]; then
   printf '%s %s\n' "${OPENSHELL_RUNTIME_REPO:-$OPENSHELL_REPO}" "$OPENSHELL_RUNTIME_COMMIT" \
