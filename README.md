@@ -1,4 +1,3 @@
-| Sandbox metrics | Unit tests of the `/proc` parsing, the sampler (CPU between readings, stale launcher files ignored), the SSE stream and its loopback and `Host` checks, and the launcher's byte counting and stats file. Not run against a real VM |
 # OpenShell Firecracker plugin
 
 Run OpenShell sandboxes as Firecracker microVMs. The gateway is not modified.
@@ -761,9 +760,9 @@ Limits:
 
 ## Sandbox metrics
 
-The driver can serve every sandbox's CPU, memory, disk and network figures, for the
-OpenShell WebUI or other local tools. It is off by default. Set a loopback address in the
-driver's environment (`firecracker-driver.env`) and restart the driver:
+The driver can serve every sandbox's CPU, memory, disk and vsock figures, for the OpenShell
+WebUI or other local tools. It is off by default. Set a loopback address in the driver's
+environment (`firecracker-driver.env`) and restart the driver:
 
 ```shell
 OPENSHELL_VM_FIRECRACKER_METRICS_BIND=127.0.0.1:9620
@@ -771,9 +770,10 @@ OPENSHELL_VM_FIRECRACKER_METRICS_BIND=127.0.0.1:9620
 
 The endpoint has no authentication, so the driver refuses any address that is not loopback,
 and answers only requests whose `Host` is a loopback name (so a web page cannot read it
-through DNS rebinding). `GET /v1/sandboxes/metrics` is a stream of server-sent events: a
-`metrics` event at once, then one every 2 seconds, each holding every sandbox the driver
-knows about, running or not:
+through DNS rebinding). `GET /v1/sandboxes/metrics` is a stream of server-sent events, each
+holding every sandbox the driver knows about, running or not. The driver takes readings every
+2 seconds while at least one client is connected, and none otherwise; a client that connects
+after a pause gets its first event once a fresh reading is taken.
 
 ```shell
 curl -N http://127.0.0.1:9620/v1/sandboxes/metrics
@@ -781,7 +781,7 @@ curl -N http://127.0.0.1:9620/v1/sandboxes/metrics
 
 ```text
 event: metrics
-data: {"sampled_at_ms":1765000000000,"sandboxes":[{"id":"6a1f…","name":"demo","workspace":"default","state":"running","vcpus":2,"cpu_percent":12.5,"memory_bytes":734003200,"memory_limit_bytes":2147483648,"disk_used_bytes":1288490188,"disk_size_bytes":4294967296,"network_rx_bytes":5242880,"network_tx_bytes":1048576,"uptime_secs":3600}]}
+data: {"sampled_at_ms":1765000000000,"sandboxes":[{"id":"6a1f…","name":"demo","workspace":"default","state":"running","accounting":"cgroup","vcpus":2,"cpu_percent":12.5,"memory_bytes":734003200,"memory_limit_bytes":2147483648,"disk_allocated_bytes":1288490188,"disk_size_bytes":4294967296,"block_read_bytes":52428800,"block_write_bytes":10485760,"vsock_rx_bytes":5242880,"vsock_tx_bytes":1048576,"uptime_secs":3600}]}
 ```
 
 Everything is measured on the host; nothing runs in the guest for it:
@@ -789,17 +789,33 @@ Everything is measured on the host; nothing runs in the guest for it:
 | Field | Meaning |
 |---|---|
 | `state` | `running` while the VM's launcher runs, else `stopped`, `deleting`, or why it is not running (`Starting`, `ProcessExited`, ...). Whether the workload is ready is the gateway's to say |
-| `cpu_percent` | CPU used by the VM's launcher, jail and Firecracker processes since the previous reading, as a percentage of one host core (as `docker stats` reports it). Absent on a VM's first reading |
-| `memory_bytes`, `memory_limit_bytes` | Resident memory of those processes (mostly the guest memory the VM has touched) and the VM's configured memory |
-| `disk_used_bytes`, `disk_size_bytes` | The writable overlay disk: bytes allocated on the host, and the disk's size. Reported for stopped sandboxes too |
-| `network_rx_bytes`, `network_tx_bytes` | Bytes to and from the guest since the VM started. The guest has no network device: everything it sends or receives crosses the launcher's vsock bridge, which counts it. This includes OpenShell's own traffic with the guest (the supervisor session, exec), not only the workload's connections |
+| `accounting` | Where CPU and memory came from: `cgroup` (the VM's own cgroup, below) or `processes` (its launcher's process tree in `/proc`) |
+| `cpu_percent` | CPU used by the VM (launcher, jail and Firecracker) since the previous reading, as a percentage of one host core (as `docker stats` reports it). Absent on a VM's first reading and after a pause in readings |
+| `memory_bytes`, `memory_limit_bytes` | The VM's anonymous memory (`cgroup`) or resident memory (`processes`), mostly the guest memory it has touched, and the VM's configured memory. Page cache from disk I/O is not counted |
+| `disk_allocated_bytes`, `disk_size_bytes` | The writable overlay disk: host space allocated to it, and its size. Space the guest frees stays allocated until it is discarded, so this is the host's cost, not how full the guest's disk is. Reported for stopped sandboxes too |
+| `block_read_bytes`, `block_write_bytes` | Bytes the VM read from and wrote to host block devices. `cgroup` accounting only |
+| `vsock_rx_bytes`, `vsock_tx_bytes` | Bytes to and from the guest since the VM started. The guest has no network device: everything it sends or receives crosses the launcher's vsock bridge, which counts it. That is the workload's connections and OpenShell's own traffic with the guest (supervisor session, exec), with TLS overhead |
 | `vcpus`, `uptime_secs` | The VM's vCPUs and time since its launcher started |
 
 A figure that cannot be measured at that moment (a stopped VM's CPU, for instance) is left
 out. Process counts are not reported: only the guest knows them.
 
-The network and size figures come from a file each launcher keeps up to date in its sandbox's
-state directory (`firecracker-stats.json`); CPU and memory come from `/proc`.
+### VM cgroups
+
+With `Delegate=yes` in the driver's systemd unit (the example unit has it), each sandbox VM
+gets a cgroup of its own, and CPU, memory and block I/O come from the kernel's accounting for
+it. The driver moves itself into `driver/` under its service cgroup and creates `vms/`; each
+launcher creates `vms/<sandbox id>` and joins it before starting the VM, so the jail and
+Firecracker are in it too. Nothing is limited: the cgroups only measure. The driver removes a
+VM's cgroup once it is empty.
+
+Without delegation (no systemd, a systemd older than 251, which does not mark delegated
+cgroups, or a driver started by hand) the driver logs why and reads `/proc` instead
+(`accounting: processes`). VM cgroups are set up only when the metrics endpoint is on.
+
+Each launcher keeps a file in its sandbox's state directory (`firecracker-stats.json`) with
+its vsock byte counts, the VM's size and its cgroup. The driver ignores a file from an earlier
+launch, and one not rewritten for 10 seconds.
 
 ## What does not work
 
@@ -848,6 +864,7 @@ state directory (`firecracker-stats.json`); CPU and memory come from `/proc`.
 | Vendored driver | **Not booted.** The end-to-end result above was with OpenShell's v0.1.6 driver plus a launcher-override patch, before the driver was vendored. The vendored driver (`v0.1.7`, with `ENV`/`WORKDIR` and the removals) passes its unit tests and builds, but has not run a sandbox. The release packaging (`driver:package`, `driver/stage-runtime.sh`) has not been run end to end either: only its source fetch and umoci download were checked |
 | Supervisor identity | Unit tests, including one that starts a stand-in supervisor from the hard link and has it fetch, verify and validate a JWT-SVID over the socket with the `spiffe` client the real supervisor uses, and a driver smoke test of the JWKS endpoints. Not run with a real supervisor or token service |
 | Image cache cleanup | Unit tests of the cleanup rules (`image_cache_gc.rs`), compiled and run on their own. The driver hooks (start, stop, delete, startup) are checked only by the driver's unit tests in CI. Not run against a real state directory |
+| Sandbox metrics | Unit tests of the `/proc` and cgroup parsing, the cgroup layout (against plain directories, not cgroupfs), the sampler (cgroup or `/proc`, CPU between readings, stale or foreign launcher files ignored), on-demand sampling and the SSE stream with its loopback and `Host` checks, and the launcher's byte counting, cgroup join and stats file. Not run against a real VM or a real delegated cgroup |
 | Not checked on that host | The sub-uid isolation path (`OPENSHELL_VM_FIRECRACKER_SUBUIDS`), the AppArmor profile in `install.sh`, the guest clock, long-running or concurrent sandboxes, image `ENV`/`WORKDIR` in a real guest, and OpenShell's conformance suite (`tests/suites/conformance` in the OpenShell repository), which is what would show parity with other drivers |
 | Other hosts | One Ubuntu-style x86_64 host only; no arm64 |
 
