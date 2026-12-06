@@ -478,7 +478,7 @@ The driver's `OPENSHELL_VM_LOCAL_IMAGE_SOURCE` (default `auto`) and
 `OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET` choose where image names without a registry host
 come from; see [Image sources](#image-sources).
 The driver's `OPENSHELL_VM_FIRECRACKER_METRICS_BIND` (a loopback address; unset is off)
-serves sandbox metrics, and its `OPENSHELL_VM_FIRECRACKER_CGROUPS` (`on` or `off`, default `off`)
+serves sandbox metrics, and its `OPENSHELL_VM_FIRECRACKER_CGROUPS` (`on` or `off`, default `on`)
 measures them from a cgroup per VM; see [Sandbox metrics](#sandbox-metrics) and
 [VM cgroups](#vm-cgroups).
 
@@ -812,7 +812,7 @@ Everything is measured on the host; nothing runs in the guest for it:
 | Field | Meaning |
 |---|---|
 | `state` | `running` while the VM's launcher runs, else `stopped`, `deleting`, or why it is not running (`Starting`, `ProcessExited`, ...). Whether the workload is ready is the gateway's to say |
-| `accounting` | Where CPU and memory came from: `cgroup` (the VM's own cgroup, below) or `processes` (its launcher's process tree in `/proc`) |
+| `accounting` | Where CPU and memory came from: `cgroup` (the VM's own cgroup, the default, below) or `processes` (its launcher's process tree in `/proc`, with VM cgroups off). Absent, with no CPU or memory, when the VM could not be measured the configured way |
 | `cpu_percent` | CPU used by the VM (launcher, jail and Firecracker) since the previous reading, as a percentage of one host core (as `docker stats` reports it). Absent on a VM's first reading and after a pause in readings |
 | `memory_bytes`, `memory_limit_bytes` | The VM's anonymous memory (`cgroup`) or resident memory (`processes`), mostly the guest memory it has touched, and the VM's configured memory. Page cache from disk I/O is not counted |
 | `disk_allocated_bytes`, `disk_size_bytes` | The writable overlay disk: host space allocated to it, and its size. Space the guest frees stays allocated until it is discarded, so this is the host's cost, not how full the guest's disk is. Reported for stopped sandboxes too |
@@ -825,16 +825,18 @@ out. Process counts are not reported: only the guest knows them.
 
 ### VM cgroups
 
-With `OPENSHELL_VM_FIRECRACKER_CGROUPS=on`, each sandbox VM gets a cgroup of its own, and CPU,
-memory and block I/O come from the kernel's accounting for it. `on` assumes the driver's cgroup
-is delegated to it, so set it only with `Delegate=yes` in the driver's systemd unit; the
-example unit sets both. The driver moves itself into `driver/` under its service cgroup and
+Each sandbox VM gets a cgroup of its own, and CPU, memory and block I/O come from the
+kernel's accounting for it. This is `OPENSHELL_VM_FIRECRACKER_CGROUPS=on`, the default, and it
+assumes the driver's cgroup is delegated to it: `Delegate=yes` in the driver's systemd unit,
+as in the example unit. The driver moves itself into `driver/` under its service cgroup and
 creates `vms/`; each launcher creates `vms/<sandbox id>` and joins it before starting the VM,
 so the jail and Firecracker are in it too. Nothing is limited: the cgroups only measure. The
 driver removes a VM's cgroup once it is empty.
 
-With `off` (the default), figures come from `/proc` (`accounting: processes`). With `on` but
-no delegation, setting up fails; the driver logs a warning saying why and uses `/proc` too.
+If the cgroup is not delegated, setting up fails: the driver logs a warning saying why, and
+the metrics have no CPU, memory or block I/O figures. There is no fallback to `/proc`, and a VM
+whose launcher could not join its cgroup has no such figures either. To measure from `/proc`
+instead (`accounting: processes`, no block I/O), set `OPENSHELL_VM_FIRECRACKER_CGROUPS=off`.
 VM cgroups are set up only when the metrics endpoint is on.
 
 Each launcher keeps a file in its sandbox's state directory (`firecracker-stats.json`) with

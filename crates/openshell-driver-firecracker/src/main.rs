@@ -22,15 +22,16 @@ struct FirecrackerArgs {
     #[arg(long, env = "OPENSHELL_VM_FIRECRACKER_METRICS_BIND")]
     metrics_bind: Option<SocketAddr>,
 
-    /// `on`: give each sandbox VM a cgroup of its own, for exact CPU, memory and
-    /// block I/O figures. It assumes the driver's cgroup is delegated to it
-    /// (`Delegate=yes` in its systemd unit) and falls back to `/proc` if not.
-    /// `off`: read `/proc`. Used only with the metrics endpoint.
+    /// `on` (default): give each sandbox VM a cgroup of its own, for exact CPU,
+    /// memory and block I/O figures. It assumes the driver's cgroup is delegated
+    /// to it (`Delegate=yes` in its systemd unit); if it is not, the driver warns
+    /// and reports no CPU, memory or block I/O. `off`: read CPU and memory from
+    /// `/proc`. Used only with the metrics endpoint.
     #[arg(
         long,
         env = "OPENSHELL_VM_FIRECRACKER_CGROUPS",
         value_enum,
-        default_value_t = Switch::Off
+        default_value_t = Switch::On
     )]
     cgroups: Switch,
 }
@@ -102,13 +103,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_cgroups_are_on_or_off_and_off_by_default() {
+    fn vm_cgroups_are_on_or_off_and_on_by_default() {
         let parse = |extra: &[&str]| {
             FirecrackerArgs::try_parse_from(
                 std::iter::once("openshell-driver-firecracker").chain(extra.iter().copied()),
             )
         };
-        assert_eq!(parse(&[]).unwrap().cgroups, Switch::Off);
+        assert_eq!(parse(&[]).unwrap().cgroups, Switch::On);
         assert_eq!(parse(&["--cgroups", "on"]).unwrap().cgroups, Switch::On);
         assert_eq!(parse(&["--cgroups", "off"]).unwrap().cgroups, Switch::Off);
         assert!(parse(&["--cgroups", "auto"]).is_err());

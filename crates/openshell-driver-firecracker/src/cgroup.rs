@@ -2,9 +2,9 @@
 
 //! A cgroup of its own for each sandbox VM, for exact CPU, memory and I/O.
 //!
-//! With `OPENSHELL_VM_FIRECRACKER_CGROUPS=on`, the driver assumes systemd has
-//! delegated its cgroup to it (`Delegate=yes` in the unit; the example unit
-//! sets both) and turns it into:
+//! With `OPENSHELL_VM_FIRECRACKER_CGROUPS=on` (the default), the driver assumes
+//! systemd has delegated its cgroup to it (`Delegate=yes` in the unit) and
+//! turns it into:
 //!
 //! ```text
 //! <service cgroup>/          controllers enabled for its children
@@ -19,8 +19,9 @@
 //! Nothing is limited: the cgroups only measure. A launcher cannot remove the
 //! cgroup it is in, so the driver removes VM cgroups that are empty.
 //!
-//! With it `off` (the default), or if preparing fails (the cgroup is not
-//! delegated after all), nothing changes and metrics come from `/proc`.
+//! With it `off`, nothing changes and CPU and memory come from `/proc`. If
+//! preparing fails (the cgroup is not delegated after all), the driver warns
+//! and the metrics have no CPU, memory or block I/O figures.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
