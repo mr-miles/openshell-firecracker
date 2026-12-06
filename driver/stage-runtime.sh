@@ -32,7 +32,8 @@ if [ -n "${OPENSHELL_RUNTIME_COMMIT:-}" ]; then
     runtime_tag="${OPENSHELL_RUNTIME_TAG:-}"
 else
     runtime_repo="$OPENSHELL_REPO"
-    runtime_commit="$OPENSHELL_COMMIT"
+    # The commit the driver's dependencies resolved to (the branch head when floating).
+    runtime_commit="$(bash "$here/resolved-commit.sh")"
     runtime_tag="${OPENSHELL_TAG:-}"
 fi
 
