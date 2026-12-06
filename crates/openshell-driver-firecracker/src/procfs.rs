@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The host's processes, read from `/proc`, as far as metrics need them: each
-//! process's parent, CPU time and resident memory.
+//! The host's processes, read from `/proc`.
+//!
+//! Only what metrics need: each process's parent, CPU time and resident
+//! memory.
 //!
 //! A sandbox's cost on the host is its VM launcher's whole process tree: the
 //! launcher, the jail shim and Firecracker, whose `vCPU` threads run the guest.
@@ -35,8 +37,9 @@ pub struct TreeUsage {
 }
 
 impl ProcessTable {
-    /// Read every process under `proc_root` (normally `/proc`). Processes
-    /// that exit while being read are skipped.
+    /// Read every process under `proc_root` (normally `/proc`).
+    ///
+    /// Processes that exit while being read are skipped.
     pub fn read(proc_root: &Path) -> std::io::Result<Self> {
         let mut processes = HashMap::new();
         for entry in std::fs::read_dir(proc_root)? {
