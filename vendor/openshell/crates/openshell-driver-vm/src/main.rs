@@ -236,6 +236,11 @@ struct Args {
     #[arg(long, env = "OPENSHELL_VM_DEFAULT_WORKDIR", default_value = "/sandbox")]
     default_workdir: String,
 
+    /// Run one host supervisor shared by every sandbox instead of one per
+    /// sandbox. Off: a dedicated supervisor per sandbox, as upstream.
+    #[arg(long, env = "OPENSHELL_VM_SHARED_SUPERVISOR", default_value_t = false)]
+    shared_supervisor: bool,
+
     /// Issue SPIFFE JWT-SVIDs to host supervisors over a per-sandbox Workload
     /// API socket, and serve the JWKS that verifies them. Off: no socket, no
     /// JWKS listener, nothing in the supervisor's environment.
@@ -422,6 +427,7 @@ async fn main() -> Result<()> {
             args.local_image_source_socket.as_deref(),
         )
         .map_err(|err| miette::miette!("{err}"))?,
+        shared_supervisor: args.shared_supervisor,
     })
     .await
     .map_err(|err| miette::miette!("{err}"))?;

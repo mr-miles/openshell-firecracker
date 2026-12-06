@@ -102,7 +102,11 @@ impl VmBoundarySpec {
                             tls: self.sandbox_tls,
                         }
                     }
-                    SandboxTransport::RuntimeInitiatedUnix { .. } => {
+                    // A shared supervisor's route (not in upstream): the
+                    // guest dials the same vsock port, and the driver relays
+                    // it to the routed listener with the route prefixed.
+                    SandboxTransport::RuntimeInitiatedUnix { .. }
+                    | SandboxTransport::RuntimeInitiatedRouted { .. } => {
                         BoundaryListener::RuntimeInitiatedVsock {
                             host_port: self.control_port,
                             tls: self.sandbox_tls,
@@ -163,6 +167,55 @@ mod tests {
             }
             .project()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn routed_transport_keeps_the_guest_on_runtime_initiated_vsock() {
+        let session_id = openshell_core::SandboxSessionId::new();
+        let material = generate_sandbox_tls_material(session_id).unwrap();
+        let route = openshell_sandbox_backend::runtime_routed::new_route_handle();
+        let provisioned = VmBoundarySpec {
+            boundary_id: "sandbox-1".to_string(),
+            generation: "generation-1".to_string(),
+            session_id,
+            session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
+            auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
+            gateway_id: "gateway-1".to_string(),
+            verification_keys: Vec::new(),
+            image_identity: "sha256:image".to_string(),
+            transport: SandboxTransport::RuntimeInitiatedRouted {
+                authority: material.server_name.clone(),
+                route: route.clone(),
+            },
+            supervisor_tls: SandboxTlsClientConfig {
+                server_name: material.server_name,
+                trust_anchor_pem: material.trust_anchor_pem,
+            },
+            sandbox_tls: SandboxTlsServerConfig {
+                certificate_chain_path: "/.openshell/state/sandbox.crt".into(),
+                private_key_path: "/.openshell/state/sandbox.key".into(),
+            },
+            control_port: 5500,
+            agent_uid: 1000,
+            agent_gid: 1000,
+            child_env: HashMap::new(),
+        }
+        .provision()
+        .unwrap();
+        assert!(matches!(
+            provisioned.boundary_config.listener,
+            BoundaryListener::RuntimeInitiatedVsock {
+                host_port: 5500,
+                ..
+            }
+        ));
+        assert_eq!(
+            provisioned.runtime_descriptor.transport,
+            SandboxTransport::RuntimeInitiatedRouted {
+                authority: provisioned.runtime_descriptor.tls.server_name.clone(),
+                route,
+            }
         );
     }
 

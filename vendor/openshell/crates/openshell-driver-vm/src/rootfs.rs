@@ -10,8 +10,8 @@ use std::io::BufWriter;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::driver::{DEFAULT_SANDBOX_UID, PREPARED_IMAGE_ROOTFS_DIR};
 
@@ -40,7 +40,20 @@ pub const fn sandbox_guest_init_path() -> &'static str {
 ///
 /// Including this in the image-cache key makes local, uncommitted guest-sandbox
 /// changes invalidate the cache even when the `OpenShell` version is unchanged.
+/// build.rs hashes the same bytes the crate embeds, once per build: every
+/// sandbox launch resolves its root disk in a fresh preparation worker
+/// process, which hashed the embedded blobs again each time.
 pub fn sandbox_guest_runtime_identity() -> String {
+    GUEST_RUNTIME_IDENTITY.to_string()
+}
+
+const GUEST_RUNTIME_IDENTITY: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/guest-runtime-identity"));
+
+/// The identity hashed from the embedded bytes at run time, as it was
+/// before build.rs computed it; the tests hold the two equal.
+#[cfg(test)]
+fn sandbox_guest_runtime_identity_of_embedded_bytes() -> String {
     let mut hasher = Sha256::new();
     hasher.update(SANDBOX);
     hasher.update(VM_INIT);
@@ -62,8 +75,122 @@ pub fn extract_host_supervisor(path: &Path) -> Result<(), String> {
     validate_host_supervisor(path)
 }
 
+/// Check the cached host supervisor against the embedded one.
+///
+/// Every sandbox launch asks, and hashing the ~50 MB file each time cost a
+/// launch hundreds of milliseconds of CPU on a host without SHA
+/// instructions. A file this driver process has hashed and found good is
+/// not hashed again while its identity is unchanged: device, inode, size,
+/// mode, mtime and ctime. Any write, chmod, chown, rename or replacement of
+/// the file changes its ctime or inode (the kernel sets ctime; no caller can
+/// set it back), so it is hashed again. The kernel stamps ctime from a
+/// coarse clock, so a rewrite within the same tick as the last change can
+/// keep the same ctime: only a file whose ctime is at least
+/// [`SETTLED_CTIME`] in the past is remembered (git's "racily clean" rule),
+/// and any later change then gets a later ctime. A new driver process
+/// remembers nothing: it hashes once more on its first launch.
 pub fn validate_host_supervisor(path: &Path) -> Result<(), String> {
-    validate_host_supervisor_digest(path, embedded_host_supervisor_digest()?)
+    static VALIDATED: Mutex<Option<ValidatedHostSupervisor>> = Mutex::new(None);
+    validate_host_supervisor_once(
+        path,
+        embedded_host_supervisor_digest()?,
+        &VALIDATED,
+        validate_host_supervisor_digest,
+    )
+}
+
+/// How old a file's ctime must be before its stamp is trusted to change
+/// with its next modification: well above any kernel timestamp tick.
+const SETTLED_CTIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A cached host supervisor that matched `digest` when it had `stamp`.
+#[derive(Clone, PartialEq, Eq)]
+struct ValidatedHostSupervisor {
+    path: PathBuf,
+    stamp: FileStamp,
+    digest: [u8; 32],
+}
+
+/// What identifies one version of a file without reading it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_wraps)]
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mode: metadata.mode(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_metadata: &fs::Metadata) -> Option<Self> {
+        None
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        fs::symlink_metadata(path).ok().as_ref().and_then(Self::of)
+    }
+
+    /// Whether the last change is [`SETTLED_CTIME`] or more in the past.
+    fn settled(&self) -> bool {
+        let (secs, nanos) = self.ctime;
+        let (Ok(secs), Ok(nanos)) = (u64::try_from(secs), u32::try_from(nanos)) else {
+            return false;
+        };
+        let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        std::time::SystemTime::now()
+            .duration_since(ctime)
+            .is_ok_and(|age| age >= SETTLED_CTIME)
+    }
+}
+
+fn validate_host_supervisor_once(
+    path: &Path,
+    expected: [u8; 32],
+    validated: &Mutex<Option<ValidatedHostSupervisor>>,
+    validate: impl Fn(&Path, [u8; 32]) -> Result<(), String>,
+) -> Result<(), String> {
+    let before = FileStamp::read(path);
+    let remembered = |stamp: FileStamp| ValidatedHostSupervisor {
+        path: path.to_path_buf(),
+        stamp,
+        digest: expected,
+    };
+    if let Some(stamp) = before
+        && validated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|known| *known == remembered(stamp))
+    {
+        return Ok(());
+    }
+    let result = validate(path, expected);
+    // Remember only a file that did not change while it was hashed and
+    // whose next change cannot share its ctime.
+    let after = FileStamp::read(path);
+    *validated.lock().unwrap_or_else(PoisonError::into_inner) = match (&result, before, after) {
+        (Ok(()), Some(before), Some(after)) if before == after && before.settled() => {
+            Some(remembered(before))
+        }
+        _ => None,
+    };
+    result
 }
 
 fn validate_host_supervisor_digest(path: &Path, expected: [u8; 32]) -> Result<(), String> {
@@ -316,55 +443,85 @@ pub fn clone_or_copy_sparse_file(source: &Path, dest: &Path) -> Result<(), Strin
     })
 }
 
-pub fn write_rootfs_image_file(
-    image_path: &Path,
-    guest_path: &str,
-    contents: &[u8],
-) -> Result<(), String> {
-    ensure_rootfs_image_parent_dirs(image_path, guest_path);
+/// Writes into one ext4 image, run as ONE `debugfs -w -f` process.
+///
+/// Each staged item is exactly the command sequence the single-file helpers
+/// used to run as one `debugfs -w -R` process per command: a `mkdir` per
+/// parent component, `rm` and `write` for a file, `set_inode_field ... mode`
+/// for a mode, `rm` for a removal, in the order they were staged. debugfs
+/// reports a failing command (an existing directory, a missing file) on
+/// stderr and exits 0 in both modes: only an unknown command or a failure to
+/// run debugfs fails the run, so one batch leaves the same disk contents and
+/// the same success or failure as the separate runs did, in one process
+/// instead of about thirty per sandbox launch. A path debugfs cannot take
+/// on one line (a newline, carriage return or NUL in it) is refused when it
+/// is staged, before anything is written. Staged file contents live in
+/// temporary files beside the image until the batch has run or is dropped.
+pub struct RootfsImageBatch {
+    image_path: PathBuf,
+    commands: Vec<String>,
+    staged_files: Vec<PathBuf>,
+}
 
-    let tmp_path = temporary_injection_path(image_path);
-    fs::write(&tmp_path, contents).map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-    let Some(quoted_guest_path) = debugfs_quote_absolute_path(guest_path) else {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("invalid debugfs guest path '{guest_path}'"));
-    };
-    let Some(quoted_tmp_path) = debugfs_quote_argument(&tmp_path.to_string_lossy()) else {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "invalid debugfs injection path '{}'",
-            tmp_path.display()
+impl RootfsImageBatch {
+    pub fn new(image_path: &Path) -> Self {
+        Self {
+            image_path: image_path.to_path_buf(),
+            commands: Vec::new(),
+            staged_files: Vec::new(),
+        }
+    }
+
+    /// Replace `guest_path` with `contents`, creating missing parents.
+    pub fn write_file(&mut self, guest_path: &str, contents: &[u8]) -> Result<(), String> {
+        let quoted_guest_path = debugfs_quote_absolute_path(guest_path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{guest_path}'"))?;
+        let mut commands = rootfs_image_parent_dir_commands(guest_path)?;
+        let tmp_path = temporary_injection_path(&self.image_path);
+        let quoted_tmp_path = debugfs_quote_argument(&tmp_path.to_string_lossy())
+            .ok_or_else(|| format!("invalid debugfs injection path '{}'", tmp_path.display()))?;
+        fs::write(&tmp_path, contents).map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        self.staged_files.push(tmp_path);
+        commands.push(format!("rm {quoted_guest_path}"));
+        commands.push(format!("write {quoted_tmp_path} {quoted_guest_path}"));
+        self.commands.append(&mut commands);
+        Ok(())
+    }
+
+    /// Set the permission bits of the regular file at `guest_path`.
+    pub fn set_file_mode(&mut self, guest_path: &str, mode: u32) -> Result<(), String> {
+        let regular_file_mode = 0o100_000 | (mode & 0o7777);
+        let quoted_guest_path = debugfs_quote_absolute_path(guest_path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{guest_path}'"))?;
+        self.commands.push(format!(
+            "set_inode_field {quoted_guest_path} mode 0{regular_file_mode:o}"
         ));
-    };
-    let _ = run_debugfs(image_path, &format!("rm {quoted_guest_path}"));
-    let result = run_debugfs(
-        image_path,
-        &format!("write {quoted_tmp_path} {quoted_guest_path}"),
-    );
-    let _ = fs::remove_file(&tmp_path);
-    result
+        Ok(())
+    }
+
+    /// Remove the file at `guest_path` (nothing happens when it is absent).
+    pub fn remove_file(&mut self, guest_path: &str) -> Result<(), String> {
+        let quoted_guest_path = debugfs_quote_absolute_path(guest_path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{guest_path}'"))?;
+        self.commands.push(format!("rm {quoted_guest_path}"));
+        Ok(())
+    }
+
+    /// Run every staged command in one debugfs process.
+    pub fn commit(self) -> Result<(), String> {
+        if self.commands.is_empty() {
+            return Ok(());
+        }
+        run_debugfs_batch(&self.image_path, &self.commands)
+    }
 }
 
-pub fn remove_rootfs_image_file(image_path: &Path, guest_path: &str) -> Result<(), String> {
-    let Some(quoted_guest_path) = debugfs_quote_absolute_path(guest_path) else {
-        return Err(format!("invalid debugfs guest path '{guest_path}'"));
-    };
-    run_debugfs(image_path, &format!("rm {quoted_guest_path}"))
-}
-
-pub fn set_rootfs_image_file_mode(
-    image_path: &Path,
-    guest_path: &str,
-    mode: u32,
-) -> Result<(), String> {
-    let regular_file_mode = 0o100_000 | (mode & 0o7777);
-    let Some(quoted_guest_path) = debugfs_quote_absolute_path(guest_path) else {
-        return Err(format!("invalid debugfs guest path '{guest_path}'"));
-    };
-    run_debugfs(
-        image_path,
-        &format!("set_inode_field {quoted_guest_path} mode 0{regular_file_mode:o}"),
-    )
+impl Drop for RootfsImageBatch {
+    fn drop(&mut self) {
+        for path in self.staged_files.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Write a tree of files into an ext4 image in one `debugfs` session.
@@ -842,9 +999,14 @@ fn format_ext4_image_from_dir(source: &Path, image_path: &Path) -> Result<(), St
     ))
 }
 
-fn ensure_rootfs_image_parent_dirs(image_path: &Path, guest_path: &str) {
+/// The `mkdir` commands for every parent component of `guest_path`, as
+/// the single-file writer always issued them (unquoted, existing ones fail
+/// harmlessly). A component debugfs would read as more than one line is
+/// refused.
+fn rootfs_image_parent_dir_commands(guest_path: &str) -> Result<Vec<String>, String> {
+    let mut commands = Vec::new();
     let Some(parent) = Path::new(guest_path).parent() else {
-        return;
+        return Ok(commands);
     };
     let mut current = String::new();
     for component in parent.components() {
@@ -852,10 +1014,14 @@ fn ensure_rootfs_image_parent_dirs(image_path: &Path, guest_path: &str) {
         if part == "/" || part.is_empty() {
             continue;
         }
+        if part.contains(['\0', '\n', '\r']) {
+            return Err(format!("invalid debugfs guest path '{guest_path}'"));
+        }
         current.push('/');
         current.push_str(&part);
-        let _ = run_debugfs(image_path, &format!("mkdir {current}"));
+        commands.push(format!("mkdir {current}"));
     }
+    Ok(commands)
 }
 
 fn normalize_sandbox_owner_in_rootfs_image(source: &Path, image_path: &Path) -> Result<(), String> {
@@ -1144,6 +1310,9 @@ fn run_debugfs_batch_file(image_path: &Path, command_path: &Path) -> Result<(), 
     }
 }
 
+/// One debugfs process per command: what the overlay writes did before
+/// [`RootfsImageBatch`]; the batch tests compare against it.
+#[cfg(test)]
 fn run_debugfs(image_path: &Path, command: &str) -> Result<(), String> {
     let output = e2fs_command("debugfs")?
         .arg("-w")
@@ -1391,6 +1560,92 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn guest_runtime_identity_built_once_matches_the_embedded_bytes() {
+        let identity = sandbox_guest_runtime_identity();
+        assert_eq!(identity.len(), 64, "{identity}");
+        assert!(identity.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(identity, sandbox_guest_runtime_identity_of_embedded_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_supervisor_validated_once_per_file_version() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Past the settle time: the file's last change is then remembered.
+        let settle = || std::thread::sleep(SETTLED_CTIME + std::time::Duration::from_millis(100));
+        let directory = tempfile::tempdir().expect("cache directory");
+        let path = directory.path().join("openshell-sandbox");
+        let good = b"trusted supervisor".as_slice();
+        let bad = b"tampered supervisor".as_slice();
+        fs::write(&path, good).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = sha256_bytes(good);
+        let validated = Mutex::new(None);
+        let hashes = AtomicUsize::new(0);
+        let count = |path: &Path, expected| {
+            hashes.fetch_add(1, Ordering::Relaxed);
+            validate_host_supervisor_digest(path, expected)
+        };
+        let check = |path: &Path| validate_host_supervisor_once(path, expected, &validated, count);
+        let hash_count = || hashes.load(Ordering::Relaxed);
+
+        // Just written: a rewrite in the same timestamp tick could keep the
+        // stamp, so it is not remembered yet.
+        check(&path).expect("first launch hashes the cache");
+        check(&path).expect("hashed again");
+        assert_eq!(hash_count(), 2, "a just-changed file is not remembered");
+        settle();
+        check(&path).expect("settled");
+        check(&path).expect("later launch");
+        check(&path).expect("later launch");
+        assert_eq!(hash_count(), 3, "hashed once while unchanged");
+
+        // Rewritten in place (same inode, same size as the good file).
+        let mut same_size = bad[..good.len()].to_vec();
+        same_size[0] = b'X';
+        fs::write(&path, &same_size).unwrap();
+        assert!(
+            check(&path).is_err(),
+            "a rewrite is hashed again and refused"
+        );
+        assert!(check(&path).is_err(), "a refused file is never remembered");
+        assert_eq!(hash_count(), 5);
+
+        // Good again, then replaced by rename (a new inode).
+        fs::write(&path, good).unwrap();
+        settle();
+        check(&path).expect("good content again");
+        let replacement = directory.path().join("replacement");
+        fs::write(&replacement, bad).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(check(&path).is_err(), "a replaced file is hashed again");
+        assert_eq!(hash_count(), 7);
+
+        // Good again, then made non-executable: the mode is part of the stamp.
+        fs::write(&path, good).unwrap();
+        settle();
+        check(&path).expect("good content again");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check(&path).is_err(), "a non-executable cache is refused");
+
+        // A different embedded supervisor (a new driver build) never reuses
+        // the memory of another digest, nor does a new driver process.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        settle();
+        check(&path).expect("good and executable");
+        let before = hash_count();
+        assert!(
+            validate_host_supervisor_once(&path, sha256_bytes(bad), &validated, count).is_err()
+        );
+        let fresh_process = Mutex::new(None);
+        validate_host_supervisor_once(&path, expected, &fresh_process, count)
+            .expect("a new process hashes again");
+        assert_eq!(hash_count(), before + 2);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1774,6 +2029,178 @@ mod tests {
 
         recover_rootfs_image(&image).expect("recover clean ext4 image");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the overlay writes did before the batch: one debugfs process
+    /// per command, in the same order.
+    enum LegacyOp<'a> {
+        Write(&'a str, &'a [u8]),
+        Mode(&'a str, u32),
+        Remove(&'a str),
+    }
+
+    fn legacy_apply(image: &Path, op: &LegacyOp<'_>) {
+        match op {
+            LegacyOp::Write(guest_path, contents) => {
+                let parent = Path::new(guest_path).parent().unwrap();
+                let mut current = String::new();
+                for component in parent.components() {
+                    let part = component.as_os_str().to_string_lossy();
+                    if part == "/" || part.is_empty() {
+                        continue;
+                    }
+                    current.push('/');
+                    current.push_str(&part);
+                    let _ = run_debugfs(image, &format!("mkdir {current}"));
+                }
+                let tmp = temporary_injection_path(image);
+                fs::write(&tmp, contents).unwrap();
+                let guest = debugfs_quote_absolute_path(guest_path).unwrap();
+                let source = debugfs_quote_argument(&tmp.to_string_lossy()).unwrap();
+                let _ = run_debugfs(image, &format!("rm {guest}"));
+                run_debugfs(image, &format!("write {source} {guest}")).unwrap();
+                fs::remove_file(&tmp).unwrap();
+            }
+            LegacyOp::Mode(guest_path, mode) => {
+                let guest = debugfs_quote_absolute_path(guest_path).unwrap();
+                let mode = 0o100_000 | (mode & 0o7777);
+                run_debugfs(image, &format!("set_inode_field {guest} mode 0{mode:o}")).unwrap();
+            }
+            LegacyOp::Remove(guest_path) => {
+                let guest = debugfs_quote_absolute_path(guest_path).unwrap();
+                run_debugfs(image, &format!("rm {guest}")).unwrap();
+            }
+        }
+    }
+
+    fn batch_apply(batch: &mut RootfsImageBatch, op: &LegacyOp<'_>) {
+        match op {
+            LegacyOp::Write(guest_path, contents) => batch.write_file(guest_path, contents),
+            LegacyOp::Mode(guest_path, mode) => batch.set_file_mode(guest_path, *mode),
+            LegacyOp::Remove(guest_path) => batch.remove_file(guest_path),
+        }
+        .unwrap();
+    }
+
+    fn debugfs_read(image: &Path, command: &str) -> String {
+        let output = e2fs_command("debugfs")
+            .unwrap()
+            .arg("-R")
+            .arg(command)
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "debugfs {command}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Every entry under `dirs` as debugfs's parseable listing (inode, mode,
+    /// uid, gid, name, size: no timestamps) plus every regular file's bytes.
+    fn image_tree(image: &Path, dirs: &[&str]) -> Vec<String> {
+        let mut tree = Vec::new();
+        for dir in dirs {
+            let listing = debugfs_read(image, &format!("ls -p {dir}"));
+            for line in listing.lines().filter(|line| line.starts_with('/')) {
+                tree.push(format!("{dir} {line}"));
+                let fields: Vec<&str> = line.split('/').collect();
+                if fields.len() > 5 && fields[2].starts_with("100") {
+                    let path = format!("{dir}/{}", fields[5]);
+                    let quoted = debugfs_quote_absolute_path(&path).unwrap();
+                    tree.push(format!(
+                        "{path} = {:?}",
+                        debugfs_read(image, &format!("cat {quoted}"))
+                    ));
+                }
+            }
+        }
+        tree
+    }
+
+    #[test]
+    fn rootfs_image_batch_writes_what_one_debugfs_per_command_wrote() {
+        if e2fs_command("debugfs").is_err() {
+            return;
+        }
+        let dir = unique_temp_dir();
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("upper/etc/openshell/init.d")).unwrap();
+        fs::write(source.join("upper/etc/openshell/init.d/stale"), "old\n").unwrap();
+        let legacy = dir.join("legacy.ext4");
+        let batched = dir.join("batched.ext4");
+        create_ext4_image_from_dir_with_size(&source, &legacy, 64 * 1024 * 1024).unwrap();
+        fs::copy(&legacy, &batched).unwrap();
+
+        // The launch's shape: drop-ins (an existing one replaced), a
+        // manifest, credentials 0600 in a new nested directory, a removal,
+        // and the harmless failures (mode or removal of a missing file).
+        let ops = [
+            LegacyOp::Write("/upper/etc/openshell/init.d/stale", b"new\n"),
+            LegacyOp::Mode("/upper/etc/openshell/init.d/stale", 0o755),
+            LegacyOp::Write("/upper/etc/openshell/init.d/two", b"#!/bin/sh\n"),
+            LegacyOp::Mode("/upper/etc/openshell/init.d/two", 0o755),
+            LegacyOp::Write("/upper/etc/openshell/init.d.manifest", b"stale\ntwo\n"),
+            LegacyOp::Mode("/upper/etc/openshell/init.d.manifest", 0o644),
+            LegacyOp::Write("/upper/.openshell/boundary/sandbox-g1.key", b"key"),
+            LegacyOp::Mode("/upper/.openshell/boundary/sandbox-g1.key", 0o600),
+            LegacyOp::Write("/upper/.openshell/boundary/with space.json", b"{}"),
+            LegacyOp::Remove("/upper/.openshell/boundary/sandbox-g1.key"),
+            LegacyOp::Write("/upper/.openshell/boundary/sandbox-g1.key", b"key2"),
+            LegacyOp::Remove("/upper/missing"),
+            LegacyOp::Mode("/upper/missing", 0o600),
+        ];
+        for op in &ops {
+            legacy_apply(&legacy, op);
+        }
+        let mut batch = RootfsImageBatch::new(&batched);
+        for op in &ops {
+            batch_apply(&mut batch, op);
+        }
+        batch.commit().expect("one debugfs run");
+
+        let dirs = [
+            "/upper",
+            "/upper/etc/openshell",
+            "/upper/etc/openshell/init.d",
+            "/upper/.openshell",
+            "/upper/.openshell/boundary",
+        ];
+        let expected = image_tree(&legacy, &dirs);
+        assert!(
+            expected
+                .iter()
+                .any(|entry| entry.contains("100755/0/0/stale/4/")),
+            "{expected:#?}"
+        );
+        assert_eq!(image_tree(&batched, &dirs), expected);
+        assert!(
+            fs::read_dir(&dir).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("inject")),
+            "staged contents are removed after the run"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rootfs_image_batch_refuses_a_path_debugfs_reads_as_two_lines() {
+        let dir = unique_temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("overlay.ext4");
+        let mut batch = RootfsImageBatch::new(&image);
+        batch.write_file("/upper/ok", b"staged").unwrap();
+        assert!(batch.write_file("/upper/a\nrm /etc/x", b"x").is_err());
+        assert!(batch.write_file("/upper/a\nb/file", b"x").is_err());
+        assert!(batch.set_file_mode("/upper/a\rb", 0o600).is_err());
+        assert!(batch.remove_file("relative").is_err());
+        assert_eq!(batch.commands.len(), 3, "only the valid write is staged");
+        drop(batch);
+        assert!(
+            fs::read_dir(&dir).unwrap().next().is_none(),
+            "a dropped batch removes its staged contents"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
