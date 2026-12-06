@@ -15,6 +15,7 @@
 //!   the driver binary that started the launcher ([`delegate`]).
 
 pub mod bridge;
+pub mod cgroup;
 pub mod check;
 pub mod cli;
 pub mod config;

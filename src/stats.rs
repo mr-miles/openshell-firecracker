@@ -30,7 +30,7 @@ pub const STATS_FILE: &str = "firecracker-stats.json";
 pub const INTERVAL: Duration = Duration::from_secs(2);
 
 /// One write of the stats file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub pid: u32,
     pub started_at_ms: u64,
@@ -41,6 +41,8 @@ pub struct Snapshot {
     pub from_guest_bytes: u64,
     /// Bytes relayed from the supervisor to the guest.
     pub to_guest_bytes: u64,
+    /// The VM's own cgroup, when it has one (see [`crate::cgroup`]).
+    pub cgroup: Option<String>,
 }
 
 impl Snapshot {
@@ -53,6 +55,7 @@ impl Snapshot {
             "mem_mib": self.mem_mib,
             "from_guest_bytes": self.from_guest_bytes,
             "to_guest_bytes": self.to_guest_bytes,
+            "cgroup": self.cgroup,
         })
         .to_string()
     }
@@ -89,7 +92,14 @@ impl Writer {
 /// Rewrite the stats file at `path` every [`INTERVAL`] until
 /// [`Writer::finish`] or the process exits. A failed write is reported once
 /// and retried on the next tick.
-pub fn spawn(path: PathBuf, traffic: Arc<Traffic>, vcpus: u8, mem_mib: u32) -> Writer {
+pub fn spawn(
+    path: PathBuf,
+    traffic: Arc<Traffic>,
+    vcpus: u8,
+    mem_mib: u32,
+    cgroup: Option<PathBuf>,
+) -> Writer {
+    let cgroup = cgroup.map(|path| path.display().to_string());
     let started_at_ms = now_ms();
     let stopped = Arc::new(Mutex::new(false));
     let thread = {
@@ -110,6 +120,7 @@ pub fn spawn(path: PathBuf, traffic: Arc<Traffic>, vcpus: u8, mem_mib: u32) -> W
                     mem_mib,
                     from_guest_bytes: traffic.from_guest.load(Ordering::Relaxed),
                     to_guest_bytes: traffic.to_guest.load(Ordering::Relaxed),
+                    cgroup: cgroup.clone(),
                 };
                 match write(&path, &snapshot) {
                     Ok(()) => reported = false,
@@ -152,6 +163,7 @@ mod tests {
             mem_mib: 2048,
             from_guest_bytes: 10,
             to_guest_bytes: 20,
+            cgroup: Some("/sys/fs/cgroup/vms/sb-1".to_string()),
         }
     }
 
@@ -169,6 +181,7 @@ mod tests {
         assert_eq!(value["mem_mib"], 2048);
         assert_eq!(value["from_guest_bytes"], 10);
         assert_eq!(value["to_guest_bytes"], 20);
+        assert_eq!(value["cgroup"], "/sys/fs/cgroup/vms/sb-1");
     }
 
     #[test]
@@ -198,7 +211,7 @@ mod tests {
         let path = dir.path().join(STATS_FILE);
         let traffic = Arc::new(Traffic::default());
         traffic.from_guest.store(7, Ordering::Relaxed);
-        let writer = spawn(path.clone(), traffic, 1, 512);
+        let writer = spawn(path.clone(), traffic, 1, 512, None);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !path.exists() && std::time::Instant::now() < deadline {
@@ -208,6 +221,7 @@ mod tests {
         assert_eq!(value["pid"], std::process::id());
         assert_eq!(value["from_guest_bytes"], 7);
         assert_eq!(value["mem_mib"], 512);
+        assert!(value["cgroup"].is_null());
 
         writer.finish();
         assert!(!path.exists(), "finish removes the file");
