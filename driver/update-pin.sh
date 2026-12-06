@@ -187,6 +187,9 @@ if [ "$DIFF" -eq 1 ]; then
             say
             say "The vendored crate is a fork of the old revision. To see the changes to re-apply:"
             say "  git -C <openshell-checkout> diff ${OLD:0:10} ${NEW:0:10} -- crates/openshell-driver-vm"
+            if printf '%s\n' "$stat" | grep -q "src/main.rs "; then
+                say "Upstream src/main.rs changed: merge it into the fork's src/cli.rs (see the README)."
+            fi
         else
             say "(none: the driver crate and its protocols are identical)"
         fi
