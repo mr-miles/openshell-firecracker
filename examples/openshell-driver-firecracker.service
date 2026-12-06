@@ -35,6 +35,10 @@ Restart=on-failure
 # killing the VMs mid-write and leaving the sandboxes in an error state. Whatever
 # is left once the driver exits is killed.
 KillMode=mixed
+# Hand the driver its own cgroup subtree, so each sandbox VM gets a cgroup and the
+# metrics endpoint (OPENSHELL_VM_FIRECRACKER_METRICS_BIND) reads its CPU, memory and
+# block I/O from the kernel. Nothing is limited. Without it, metrics come from /proc.
+Delegate=yes
 # Each VM's stop is bounded at under 30 seconds and VMs stop in parallel.
 TimeoutStopSec=60
 # After any driver restart, restart the gateway by hand
