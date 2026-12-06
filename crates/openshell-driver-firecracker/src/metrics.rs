@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The sandbox metrics endpoint: every sandbox the driver knows about, as
-//! server-sent events, on a loopback listener of its own.
+//! The sandbox metrics endpoint.
+//!
+//! Every sandbox the driver knows about, as server-sent events, on a loopback
+//! listener of its own.
 //!
 //! `GET /v1/sandboxes/metrics` answers `text/event-stream`. Each `metrics`
 //! event's data is one [`Snapshot`] as JSON; the first is sent at once and the
@@ -59,8 +61,9 @@ pub async fn bind(addr: SocketAddr) -> Result<TcpListener, String> {
         .map_err(|error| format!("bind the metrics listener on {addr}: {error}"))
 }
 
-/// The service to run beside the driver: sample every [`INTERVAL`] and serve
-/// the readings on `listener`.
+/// The service to run beside the driver.
+///
+/// It samples every [`INTERVAL`] and serves the readings on `listener`.
 pub fn service(listener: TcpListener) -> ExtraService {
     Box::new(move |driver: VmDriver| -> BoxFuture<'static, ()> {
         Box::pin(async move {
@@ -113,8 +116,9 @@ struct Shared {
     port: u16,
 }
 
-/// The endpoint's routes, serving readings from `latest`. `port` is the
-/// listener's, for the `Host` check.
+/// The endpoint's routes, serving readings from `latest`.
+///
+/// `port` is the listener's, for the `Host` check.
 pub fn router(latest: watch::Receiver<Arc<Snapshot>>, port: u16) -> Router {
     Router::new()
         .route(PATH, get(stream))

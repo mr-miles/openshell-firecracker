@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The driver process: flags, tracing, the compute-driver gRPC server and
-//! its side listeners. The `openshell-driver-vm` binary is [`run`] with no
-//! extra services; a backend crate built on this one can pass its own.
+//! The driver process.
+//!
+//! Flags, tracing, the compute-driver gRPC server and its side listeners. The
+//! `openshell-driver-vm` binary is [`run`] with no extra services; a backend
+//! crate built on this one can pass its own.
 
 use crate::VERSION;
 use crate::{VmDriver, VmDriverConfig, procguard};
@@ -323,9 +325,11 @@ pub struct Args {
     local_image_source_socket: Option<String>,
 }
 
-/// A service started beside the compute driver with a handle to it, such as
-/// an extra listener. It runs until it returns or the driver exits; set up
-/// anything that can fail (binding a port) before calling [`run`].
+/// A service started beside the compute driver, with a handle to it.
+///
+/// An extra listener, for instance. It runs until it returns or the driver
+/// exits; set up anything that can fail (binding a port) before calling
+/// [`run`].
 pub type ExtraService = Box<dyn FnOnce(VmDriver) -> futures::future::BoxFuture<'static, ()> + Send>;
 
 /// Run the VM compute driver with `args` until it is shut down, with

@@ -2870,9 +2870,10 @@ impl VmDriver {
         }
     }
 
-    /// What the driver knows about each sandbox right now, for read-only
-    /// observers such as a metrics endpoint. Taking the views holds the
-    /// registry briefly and changes nothing.
+    /// What the driver knows about each sandbox right now.
+    ///
+    /// For read-only observers such as a metrics endpoint. Taking the views
+    /// holds the registry briefly and changes nothing.
     pub async fn sandbox_views(&self) -> Vec<SandboxView> {
         let records: Vec<_> = {
             let registry = self.registry.lock().await;

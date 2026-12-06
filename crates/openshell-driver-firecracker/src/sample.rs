@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! One reading of every sandbox's resource use, built from what the driver
-//! knows about its sandboxes, the host's processes and each sandbox's state
-//! directory.
+//! One reading of every sandbox's resource use.
+//!
+//! Built from what the driver knows about its sandboxes, the host's processes
+//! and each sandbox's state directory.
 //!
 //! All figures are measured from the host; nothing is asked of the guest:
 //!
@@ -27,12 +28,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::procfs::ProcessTable;
 
-/// The overlay disk's name in a sandbox's state directory (the vendored
-/// driver's `SANDBOX_OVERLAY_IMAGE`).
+/// The overlay disk's name in a sandbox's state directory.
+///
+/// The vendored driver's `SANDBOX_OVERLAY_IMAGE`.
 pub const OVERLAY_FILE: &str = "overlay.ext4";
 
-/// The launcher's stats file in a sandbox's state directory (the launcher's
-/// `stats::STATS_FILE`; the two crates share no code).
+/// The launcher's stats file in a sandbox's state directory.
+///
+/// The launcher's `stats::STATS_FILE`; the two crates share no code.
 pub const LAUNCHER_STATS_FILE: &str = "firecracker-stats.json";
 
 const MIB: u64 = 1024 * 1024;
@@ -44,8 +47,10 @@ pub struct Snapshot {
     pub sandboxes: Vec<SandboxMetrics>,
 }
 
-/// One sandbox's figures. A figure that cannot be measured right now (the
-/// VM is not running, or this is its first reading) is left out.
+/// One sandbox's figures.
+///
+/// A figure that cannot be measured right now (the VM is not running, or
+/// this is its first reading) is left out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SandboxMetrics {
     pub id: String,
@@ -89,8 +94,9 @@ pub struct LauncherStats {
 }
 
 impl LauncherStats {
-    /// The stats in `state_dir`, if the launcher with `launcher_pid` wrote
-    /// them. A file from an earlier launch carries another pid and is ignored.
+    /// The stats in `state_dir`, if the launcher with `launcher_pid` wrote them.
+    ///
+    /// A file from an earlier launch carries another pid and is ignored.
     pub fn read(state_dir: &Path, launcher_pid: u32) -> Option<Self> {
         let text = std::fs::read_to_string(state_dir.join(LAUNCHER_STATS_FILE)).ok()?;
         let stats: Self = serde_json::from_str(&text).ok()?;
@@ -179,8 +185,9 @@ impl Sampler {
     }
 }
 
-/// CPU use between two readings of the same launcher tree, as a percentage of
-/// one core. `None` when no time has passed.
+/// CPU use between two readings of the same launcher tree.
+///
+/// A percentage of one core; `None` when no time has passed.
 #[allow(
     clippy::cast_precision_loss,
     reason = "tick counts and durations are far below 2^52"
