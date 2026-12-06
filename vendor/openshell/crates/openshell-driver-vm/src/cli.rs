@@ -325,6 +325,16 @@ pub struct Args {
     local_image_source_socket: Option<String>,
 }
 
+impl Args {
+    /// Whether this process is an image-preparation worker, not the driver.
+    ///
+    /// The driver runs its own binary as the worker, so a crate built on this
+    /// one must not start its own services (listeners, cgroup setup) there.
+    pub fn is_internal_worker(&self) -> bool {
+        self.internal_prepare_image.is_some()
+    }
+}
+
 /// A service started beside the compute driver, with a handle to it.
 ///
 /// An extra listener, for instance. It runs until it returns or the driver
@@ -811,6 +821,17 @@ mod tests {
         assert!(!args.upstream_proxy_auth_allow_insecure);
         assert!(!args.upstream_proxy_connect_by_hostname);
         assert!(args.upstream_proxy_ca_bundle.is_none());
+    }
+
+    #[test]
+    fn the_image_preparation_worker_is_told_apart_from_the_driver() {
+        assert!(!Args::parse_from(["openshell-driver-vm"]).is_internal_worker());
+        let worker = Args::parse_from([
+            "openshell-driver-vm",
+            "--internal-prepare-image",
+            "/state/images/preparations/request.json",
+        ]);
+        assert!(worker.is_internal_worker());
     }
 
     #[test]
