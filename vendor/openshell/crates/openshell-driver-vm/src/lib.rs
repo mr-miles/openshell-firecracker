@@ -12,6 +12,8 @@ compile_error!(
 );
 
 #[cfg(feature = "compute-driver")]
+pub mod cli;
+#[cfg(feature = "compute-driver")]
 pub mod driver;
 #[cfg(feature = "compute-driver")]
 mod image_cache_gc;
@@ -38,7 +40,7 @@ pub mod supervisor_identity;
 mod version;
 
 #[cfg(feature = "compute-driver")]
-pub use driver::{VmDriver, VmDriverConfig};
+pub use driver::{SandboxView, VmDriver, VmDriverConfig};
 #[cfg(feature = "compute-driver")]
 pub use lifecycle::{
     ExtensionCapabilities, ExtensionDescriptor, GuestInitDropin, LaunchAbortReason, LaunchPlan,
