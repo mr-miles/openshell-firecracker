@@ -12,7 +12,7 @@ use openshell_driver_vm::cli;
 #[derive(Parser, Debug)]
 #[command(name = "openshell-driver-firecracker")]
 #[command(version = openshell_driver_vm::VERSION)]
-struct Args {
+struct FirecrackerArgs {
     #[command(flatten)]
     driver: cli::Args,
 
@@ -42,7 +42,7 @@ enum Switch {
 }
 
 fn main() -> miette::Result<()> {
-    let args = Args::parse();
+    let args = FirecrackerArgs::parse();
     // The driver runs this binary as its image-preparation worker too; the
     // worker starts none of the driver's services.
     let metrics_bind = args
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn vm_cgroups_are_on_or_off_and_off_by_default() {
         let parse = |extra: &[&str]| {
-            Args::try_parse_from(
+            FirecrackerArgs::try_parse_from(
                 std::iter::once("openshell-driver-firecracker").chain(extra.iter().copied()),
             )
         };
