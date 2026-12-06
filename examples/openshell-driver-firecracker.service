@@ -37,8 +37,10 @@ Restart=on-failure
 KillMode=mixed
 # Hand the driver its own cgroup subtree, so each sandbox VM gets a cgroup and the
 # metrics endpoint (OPENSHELL_VM_FIRECRACKER_METRICS_BIND) reads its CPU, memory and
-# block I/O from the kernel. Nothing is limited. Without it, metrics come from /proc.
+# block I/O from the kernel. Nothing is limited. The two lines go together: the
+# variable tells the driver the cgroup is delegated. Drop both to use /proc.
 Delegate=yes
+Environment=OPENSHELL_VM_FIRECRACKER_CGROUPS=on
 # Each VM's stop is bounded at under 30 seconds and VMs stop in parallel.
 TimeoutStopSec=60
 # After any driver restart, restart the gateway by hand

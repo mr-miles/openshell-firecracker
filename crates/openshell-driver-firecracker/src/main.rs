@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use openshell_driver_firecracker::cgroup;
 use openshell_driver_firecracker::metrics::{self, Cgroups};
 use openshell_driver_vm::cli;
@@ -21,6 +21,24 @@ struct Args {
     /// addresses only (the endpoint has no authentication); off when unset.
     #[arg(long, env = "OPENSHELL_VM_FIRECRACKER_METRICS_BIND")]
     metrics_bind: Option<SocketAddr>,
+
+    /// `on`: give each sandbox VM a cgroup of its own, for exact CPU, memory and
+    /// block I/O figures. It assumes the driver's cgroup is delegated to it
+    /// (`Delegate=yes` in its systemd unit) and falls back to `/proc` if not.
+    /// `off`: read `/proc`. Used only with the metrics endpoint.
+    #[arg(
+        long,
+        env = "OPENSHELL_VM_FIRECRACKER_CGROUPS",
+        value_enum,
+        default_value_t = Switch::Off
+    )]
+    cgroups: Switch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> miette::Result<()> {
@@ -30,7 +48,10 @@ fn main() -> miette::Result<()> {
     let metrics_bind = args
         .metrics_bind
         .filter(|_| !args.driver.is_internal_worker());
-    let cgroups = metrics_bind.map(|_| prepare_cgroups());
+    let cgroups = metrics_bind.map(|_| match args.cgroups {
+        Switch::On => prepare_cgroups(),
+        Switch::Off => Cgroups::Off,
+    });
     if let Some(Cgroups::Delegated(tree)) = &cgroups {
         // SAFETY: no other thread exists yet: the runtime is built below.
         // Launchers inherit the variable and create their VM cgroups there.
@@ -56,24 +77,40 @@ fn main() -> miette::Result<()> {
     })
 }
 
-/// Give sandbox VMs cgroups of their own, if systemd delegated ours.
+/// Give sandbox VMs cgroups of their own, under this process's cgroup, which
+/// is assumed to be delegated to it.
 fn prepare_cgroups() -> Cgroups {
     let own = match std::fs::read_to_string("/proc/self/cgroup") {
         Ok(own) => own,
-        Err(error) => return Cgroups::Unavailable(format!("read /proc/self/cgroup: {error}")),
+        Err(error) => return Cgroups::Failed(format!("read /proc/self/cgroup: {error}")),
     };
     let Some(path) = cgroup::own_path(&own) else {
-        return Cgroups::Unavailable("the host does not use cgroup v2".to_string());
+        return Cgroups::Failed("the host does not use cgroup v2".to_string());
     };
     let root = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-    if !cgroup::is_delegated(&root) {
-        return Cgroups::Unavailable(format!(
-            "{} is not delegated to the driver (Delegate=yes in its systemd unit)",
-            root.display()
-        ));
-    }
     match cgroup::prepare(&root, std::process::id()) {
         Ok(tree) => Cgroups::Delegated(tree),
-        Err(error) => Cgroups::Unavailable(error),
+        Err(error) => Cgroups::Failed(format!(
+            "{error} (is {} delegated to the driver, with Delegate=yes in its systemd unit?)",
+            root.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_cgroups_are_on_or_off_and_off_by_default() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                std::iter::once("openshell-driver-firecracker").chain(extra.iter().copied()),
+            )
+        };
+        assert_eq!(parse(&[]).unwrap().cgroups, Switch::Off);
+        assert_eq!(parse(&["--cgroups", "on"]).unwrap().cgroups, Switch::On);
+        assert_eq!(parse(&["--cgroups", "off"]).unwrap().cgroups, Switch::Off);
+        assert!(parse(&["--cgroups", "auto"]).is_err());
     }
 }

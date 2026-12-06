@@ -2,8 +2,9 @@
 
 //! A cgroup of its own for each sandbox VM, for exact CPU, memory and I/O.
 //!
-//! When systemd delegates the driver's cgroup to it (`Delegate=yes` in the
-//! unit), the driver turns it into:
+//! With `OPENSHELL_VM_FIRECRACKER_CGROUPS=on`, the driver assumes systemd has
+//! delegated its cgroup to it (`Delegate=yes` in the unit; the example unit
+//! sets both) and turns it into:
 //!
 //! ```text
 //! <service cgroup>/          controllers enabled for its children
@@ -18,8 +19,8 @@
 //! Nothing is limited: the cgroups only measure. A launcher cannot remove the
 //! cgroup it is in, so the driver removes VM cgroups that are empty.
 //!
-//! Without delegation (no systemd, an older systemd, or a driver started by
-//! hand) nothing changes and metrics come from `/proc`.
+//! With it `off` (the default), or if preparing fails (the cgroup is not
+//! delegated after all), nothing changes and metrics come from `/proc`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -45,14 +46,6 @@ pub fn own_path(proc_self_cgroup: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("0::"))
         .map(str::trim)
         .filter(|path| path.starts_with('/'))
-}
-
-/// Whether systemd delegated `cgroup` (it marks a delegated cgroup with the
-/// `user.delegate` extended attribute).
-pub fn is_delegated(cgroup: &Path) -> bool {
-    let mut value = [0_u8; 8];
-    rustix::fs::getxattr(cgroup, "user.delegate", &mut value)
-        .is_ok_and(|len| value.get(..len) == Some(b"1".as_slice()))
 }
 
 /// Turn the delegated cgroup `root` into the layout above, moving the process
