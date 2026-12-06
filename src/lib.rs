@@ -25,4 +25,5 @@ pub mod envfile;
 pub mod launcher;
 pub mod locate;
 pub mod signals;
+pub mod stats;
 pub mod subids;
