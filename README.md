@@ -122,6 +122,13 @@ new one (`git merge-file`). That is how the fork was moved from `8d0797a` to `v0
 added fields to `SupervisorAuthBundle` and `DriverTracingConfig` and fixed guest directory
 permissions under a private umask.
 
+One file moved: upstream's `src/main.rs` is the fork's `src/cli.rs` (it runs as a library
+function, `cli::run`, so `openshell-driver-firecracker` can start the same driver), and the
+fork's `src/main.rs` is a small wrapper with no upstream counterpart. Merge upstream's
+`main.rs` changes into `cli.rs`: base is upstream `src/main.rs` at the old pin, ours is
+`vendor/openshell/crates/openshell-driver-vm/src/cli.rs`, theirs is upstream `src/main.rs` at
+the new pin.
+
 ### Version
 
 The driver declares the plugin's own release version to the gateway (in `driver_version` and
