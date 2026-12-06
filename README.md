@@ -558,8 +558,20 @@ to `--memory` ([CPU and memory](#cpu-and-memory)).
 **`overlay_disk_mib`** is the size of the sandbox's writable overlay disk, which holds
 everything the workload writes. The default is `OPENSHELL_VM_OVERLAY_DISK_MIB` (4096). A
 request must be between 256 and `OPENSHELL_VM_MAX_OVERLAY_DISK_MIB` (default 65536). The disk
-is a sparse file, so the host spends only what the guest writes. The size is fixed when the
-sandbox is created. Stop and start keep it, because they reuse the same request.
+is a sparse file, so the host spends only what the guest writes. The request sets the size of
+a new overlay only. Once the disk exists, its size is whatever the file holds, so you can grow
+it while the sandbox is stopped:
+
+```sh
+cd <state-dir>/sandboxes/<sandbox-id>
+e2fsck -f overlay.ext4
+truncate -s 16G overlay.ext4   # grow the file first
+resize2fs overlay.ext4         # then the filesystem, to fill it
+```
+
+On start the driver checks only that the file is at least as large as the ext4 filesystem it
+holds, then runs `e2fsck -p`. A truncated or damaged disk fails the start; a grown one boots.
+Shrink in the other order (`resize2fs` to the smaller size, then `truncate`).
 
 **`files`** copies files and directories from the host into the guest:
 
