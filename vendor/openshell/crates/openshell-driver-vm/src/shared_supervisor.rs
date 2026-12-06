@@ -46,7 +46,8 @@ use openshell_core::proto::supervisor_host::v1::supervisor_host_server::{
     SupervisorHost, SupervisorHostServer,
 };
 use openshell_core::proto::supervisor_host::v1::{
-    HostGatewayMessage, HostMessage, SandboxInstanceAssignment, SandboxInstancePhase,
+    HostGatewayMessage, HostMessage, RegisterSupervisorRequest, RegisterSupervisorResponse,
+    SandboxInstanceAssignment, SandboxInstancePhase,
 };
 use openshell_supervisor_control::{
     DEFAULT_MAX_MEMBERS_PER_GATEWAY, HostIdentity, InstanceOwner, MemberView, ObservedInstance,
@@ -626,6 +627,25 @@ struct HostService {
 
 #[tonic::async_trait]
 impl SupervisorHost for HostService {
+    type RegisterSupervisorStream = Pin<
+        Box<
+            dyn tokio_stream::Stream<Item = Result<RegisterSupervisorResponse, Status>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    /// Warm supervisors wait here for a prepared runtime to be claimed. This
+    /// driver prepares no runtimes, so it has nothing to hand out.
+    async fn register_supervisor(
+        &self,
+        _request: Request<RegisterSupervisorRequest>,
+    ) -> Result<Response<Self::RegisterSupervisorStream>, Status> {
+        Err(Status::unimplemented(
+            "the VM driver does not prepare warm supervisors",
+        ))
+    }
+
     type AttachStream = Pin<
         Box<dyn tokio_stream::Stream<Item = Result<HostGatewayMessage, Status>> + Send + 'static>,
     >;
@@ -878,6 +898,7 @@ mod tests {
                     generation: "generation-1".to_string(),
                     launch_material: b"{}".to_vec(),
                     takeover: None,
+                    prepared: false,
                 },
                 auth_epoch: 1,
                 process_id: process_id.to_string(),
