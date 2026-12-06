@@ -36,7 +36,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::cgroup::Tree;
 use crate::procfs::ProcessTable;
-use crate::sample::{Sampler, Snapshot};
+use crate::sample::{Measure, Sampler, Snapshot};
 
 /// The endpoint's path.
 pub const PATH: &str = "/v1/sandboxes/metrics";
@@ -73,9 +73,10 @@ pub async fn bind(addr: SocketAddr) -> Result<TcpListener, String> {
 pub enum Cgroups {
     /// VM cgroups live under this tree.
     Delegated(Tree),
-    /// Turned off: figures come from `/proc`.
+    /// Turned off: CPU and memory come from `/proc`.
     Off,
-    /// Turned on, but preparing failed (this is why): figures come from `/proc`.
+    /// Turned on, but preparing failed (this is why): no CPU, memory or block
+    /// I/O figures, and no fallback to `/proc`.
     Failed(String),
 }
 
@@ -86,18 +87,21 @@ pub enum Cgroups {
 pub fn service(listener: TcpListener, cgroups: Cgroups) -> ExtraService {
     Box::new(move |driver: VmDriver| -> BoxFuture<'static, ()> {
         Box::pin(async move {
-            let tree = match cgroups {
+            let measure = match cgroups {
                 Cgroups::Delegated(tree) => {
                     tracing::info!(vms = %tree.vms.display(), "sandbox VMs get cgroups of their own");
-                    Some(tree)
+                    Measure::Cgroups(tree)
                 }
                 Cgroups::Off => {
-                    tracing::info!("VM cgroups are off; sandbox metrics come from /proc");
-                    None
+                    tracing::info!("VM cgroups are off; CPU and memory figures come from /proc");
+                    Measure::Processes
                 }
                 Cgroups::Failed(reason) => {
-                    tracing::warn!(%reason, "VM cgroups could not be set up; sandbox metrics come from /proc");
-                    None
+                    tracing::warn!(
+                        %reason,
+                        "VM cgroups could not be set up; sandbox metrics have no CPU, memory or block I/O figures"
+                    );
+                    Measure::Nothing
                 }
             };
             if let Ok(addr) = listener.local_addr() {
@@ -112,7 +116,7 @@ pub fn service(listener: TcpListener, cgroups: Cgroups) -> ExtraService {
                     tracing::error!(%error, "sandbox metrics server failed");
                 }
             });
-            sample_while_watched(&driver, &readings, &wake, tree).await;
+            sample_while_watched(&driver, &readings, &wake, measure).await;
             server.abort();
         })
     })
@@ -122,10 +126,10 @@ async fn sample_while_watched(
     driver: &VmDriver,
     readings: &watch::Sender<Arc<Snapshot>>,
     wake: &Notify,
-    cgroups: Option<Tree>,
+    measure: Measure,
 ) {
     let ticks_per_second = rustix::param::clock_ticks_per_second();
-    let mut sampler = Sampler::new(ticks_per_second, INTERVAL * 3, cgroups);
+    let mut sampler = Sampler::new(ticks_per_second, INTERVAL * 3, measure);
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -138,7 +142,7 @@ async fn sample_while_watched(
         let views = driver.sandbox_views().await;
         let reading = tokio::task::spawn_blocking(move || {
             let now_ms = now_ms();
-            let processes = if sampler.needs_processes(&views, now_ms) {
+            let processes = if sampler.needs_processes(&views) {
                 ProcessTable::read(Path::new("/proc")).unwrap_or_default()
             } else {
                 ProcessTable::default()

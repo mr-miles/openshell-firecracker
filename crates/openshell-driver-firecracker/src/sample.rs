@@ -6,9 +6,10 @@
 //! the host's processes) and each sandbox's state directory. All figures are
 //! measured on the host; nothing is asked of the guest:
 //!
-//! - CPU, memory and block I/O come from the VM's own cgroup when it has one
-//!   (see [`crate::cgroup`]), else from its launcher's process tree in `/proc`
-//!   (no block I/O then). CPU is a percentage of one host core, as `docker
+//! - CPU, memory and block I/O come from the VM's own cgroup (see
+//!   [`crate::cgroup`]), or with VM cgroups off from its launcher's process
+//!   tree in `/proc` (no block I/O then). There is no fallback between the
+//!   two: a VM that cannot be measured the configured way has no such figures. CPU is a percentage of one host core, as `docker
 //!   stats` reports it, over the time since the previous reading. Memory is
 //!   the VM's anonymous memory (cgroup) or resident memory (`/proc`): mostly
 //!   the guest memory it has touched.
@@ -153,6 +154,18 @@ struct Usage {
     block: Option<(u64, u64)>,
 }
 
+/// Where CPU, memory and block I/O come from. There is no fallback between
+/// them: a VM that cannot be measured this way has no such figures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Measure {
+    /// Each VM's own cgroup under this tree.
+    Cgroups(Tree),
+    /// Each VM's launcher process tree in `/proc` (no block I/O).
+    Processes,
+    /// Neither: VM cgroups were wanted but could not be set up.
+    Nothing,
+}
+
 /// Builds snapshots, remembering each sandbox's CPU time between readings.
 #[derive(Debug)]
 pub struct Sampler {
@@ -160,36 +173,30 @@ pub struct Sampler {
     /// Readings further apart than this give no CPU figure: a percentage
     /// over a long gap (sampling paused while nobody watched) misleads.
     max_gap: Duration,
-    cgroups: Option<Tree>,
+    measure: Measure,
     previous: HashMap<String, CpuMark>,
 }
 
 impl Sampler {
-    pub fn new(ticks_per_second: u64, max_gap: Duration, cgroups: Option<Tree>) -> Self {
+    pub fn new(ticks_per_second: u64, max_gap: Duration, measure: Measure) -> Self {
         Self {
             ticks_per_second: ticks_per_second.max(1),
             max_gap,
-            cgroups,
+            measure,
             previous: HashMap::new(),
         }
     }
 
-    /// Whether some running VM has no usable cgroup this time.
+    /// Whether a reading needs the process table, which scans `/proc`.
     ///
-    /// Only then does a reading need the process table, which scans `/proc`.
-    pub fn needs_processes(&self, views: &[SandboxView], now_ms: u64) -> bool {
-        views.iter().any(|view| {
-            view.launcher_pid.is_some_and(|pid| {
-                LauncherStats::read(&view.state_dir, pid, now_ms)
-                    .and_then(|stats| self.cgroup_of(&stats))
-                    .is_none()
-            })
-        })
+    /// Only when measuring processes, and some VM is running.
+    pub fn needs_processes(&self, views: &[SandboxView]) -> bool {
+        self.measure == Measure::Processes && views.iter().any(|view| view.launcher_pid.is_some())
     }
 
     /// Read every sandbox in `views`.
     ///
-    /// `processes` is consulted for running VMs without a cgroup.
+    /// `processes` is consulted only when measuring processes.
     pub fn sample(
         &mut self,
         views: &[SandboxView],
@@ -204,7 +211,7 @@ impl Sampler {
             .collect();
         sandboxes
             .sort_by(|a, b| (&a.workspace, &a.name, &a.id).cmp(&(&b.workspace, &b.name, &b.id)));
-        if let Some(tree) = &self.cgroups {
+        if let Measure::Cgroups(tree) = &self.measure {
             let keep = views.iter().map(|view| view.id.as_str()).collect();
             tree.remove_empty(&keep);
         }
@@ -271,42 +278,42 @@ impl Sampler {
         metrics
     }
 
-    /// The VM cgroup named in `stats`, if it is one of this driver's.
-    fn cgroup_of(&self, stats: &LauncherStats) -> Option<PathBuf> {
-        let tree = self.cgroups.as_ref()?;
-        let cgroup = stats.cgroup.as_ref()?;
-        tree.contains(cgroup).then(|| cgroup.clone())
-    }
-
+    /// A VM's usage, measured the configured way. `None` when that way has
+    /// nothing for it (its launcher did not join a cgroup, say): no figures,
+    /// rather than figures measured some other way.
     fn usage(
         &self,
         stats: Option<&LauncherStats>,
         pid: u32,
         processes: &ProcessTable,
     ) -> Option<Usage> {
-        let from_cgroup = stats
-            .and_then(|stats| self.cgroup_of(stats))
-            .and_then(|dir| cgroup::usage(&dir));
-        if let Some(usage) = from_cgroup {
-            return Some(Usage {
-                accounting: Accounting::Cgroup,
-                cpu_usec: usage.cpu_usec,
-                memory_bytes: usage.memory_bytes,
-                block: usage.block_read_bytes.zip(usage.block_write_bytes),
-            });
+        match &self.measure {
+            Measure::Cgroups(tree) => {
+                let cgroup = stats?.cgroup.as_ref().filter(|path| tree.contains(path))?;
+                let usage = cgroup::usage(cgroup)?;
+                Some(Usage {
+                    accounting: Accounting::Cgroup,
+                    cpu_usec: usage.cpu_usec,
+                    memory_bytes: usage.memory_bytes,
+                    block: usage.block_read_bytes.zip(usage.block_write_bytes),
+                })
+            }
+            Measure::Processes => {
+                let tree = processes.tree_usage(pid)?;
+                Some(Usage {
+                    accounting: Accounting::Processes,
+                    cpu_usec: Some(
+                        tree.cpu_ticks
+                            .saturating_mul(1_000_000)
+                            .checked_div(self.ticks_per_second)
+                            .unwrap_or(0),
+                    ),
+                    memory_bytes: Some(tree.rss_bytes),
+                    block: None,
+                })
+            }
+            Measure::Nothing => None,
         }
-        let tree = processes.tree_usage(pid)?;
-        Some(Usage {
-            accounting: Accounting::Processes,
-            cpu_usec: Some(
-                tree.cpu_ticks
-                    .saturating_mul(1_000_000)
-                    .checked_div(self.ticks_per_second)
-                    .unwrap_or(0),
-            ),
-            memory_bytes: Some(tree.rss_bytes),
-            block: None,
-        })
     }
 }
 
@@ -416,9 +423,9 @@ mod tests {
             .unwrap();
         write_stats(&dir, 100, 70_000, None);
         let views = [view(root.path(), "sb-1", Some(100))];
-        let mut sampler = Sampler::new(100, GAP, None);
+        let mut sampler = Sampler::new(100, GAP, Measure::Processes);
         let start = Instant::now();
-        assert!(sampler.needs_processes(&views, 70_000));
+        assert!(sampler.needs_processes(&views));
 
         let first = sampler.sample(
             &views,
@@ -462,12 +469,9 @@ mod tests {
         let dir = sandbox_dir(root.path(), "sb-1");
         write_stats(&dir, 100, 70_000, Some(&cgroup));
         let views = [view(root.path(), "sb-1", Some(100))];
-        let mut sampler = Sampler::new(100, GAP, Some(Tree { vms }));
+        let mut sampler = Sampler::new(100, GAP, Measure::Cgroups(Tree { vms }));
         let start = Instant::now();
-        assert!(
-            !sampler.needs_processes(&views, 70_000),
-            "no /proc scan needed"
-        );
+        assert!(!sampler.needs_processes(&views), "no /proc scan needed");
 
         let first = sampler.sample(&views, &ProcessTable::default(), start, 70_000);
         let sandbox = &first.sandboxes[0];
@@ -503,7 +507,7 @@ mod tests {
         let mut sampler = Sampler::new(
             100,
             GAP,
-            Some(Tree {
+            Measure::Cgroups(Tree {
                 vms: root.path().join("vms"),
             }),
         );
@@ -513,10 +517,10 @@ mod tests {
             Instant::now(),
             70_000,
         );
-        assert_eq!(
-            snapshot.sandboxes[0].accounting,
-            Some(Accounting::Processes)
-        );
+        // Not measured at all: no figures from /proc in its place.
+        assert_eq!(snapshot.sandboxes[0].accounting, None);
+        assert_eq!(snapshot.sandboxes[0].memory_bytes, None);
+        assert_eq!(snapshot.sandboxes[0].vsock_rx_bytes, Some(4000));
     }
 
     #[test]
@@ -525,7 +529,7 @@ mod tests {
         let dir = sandbox_dir(root.path(), "sb-2");
         // Last written 11 s ago: the launcher has stopped updating it.
         write_stats(&dir, 100, 59_000, None);
-        let mut sampler = Sampler::new(100, GAP, None);
+        let mut sampler = Sampler::new(100, GAP, Measure::Processes);
         let stale = sampler.sample(
             &[view(root.path(), "sb-2", Some(100))],
             &table(&[(100, 1, 10, 100)]),
@@ -554,7 +558,7 @@ mod tests {
     fn cpu_is_not_reported_across_a_long_gap_or_a_new_launcher() {
         let root = tempfile::tempdir().unwrap();
         sandbox_dir(root.path(), "sb-3");
-        let mut sampler = Sampler::new(100, GAP, None);
+        let mut sampler = Sampler::new(100, GAP, Measure::Processes);
         let start = Instant::now();
         let mut read = |pid: u32, ticks: u64, secs: u64| {
             sampler
@@ -579,7 +583,7 @@ mod tests {
         let dir = sandbox_dir(root.path(), "sb-4");
         std::fs::write(dir.join(OVERLAY_FILE), b"disk").unwrap();
         write_stats(&dir, 100, 70_000, None);
-        let snapshot = Sampler::new(100, GAP, None).sample(
+        let snapshot = Sampler::new(100, GAP, Measure::Processes).sample(
             &[view(root.path(), "sb-4", None)],
             &table(&[(100, 1, 10, 100)]),
             Instant::now(),
@@ -610,7 +614,7 @@ mod tests {
         let vms = root.path().join("vms");
         std::fs::create_dir_all(vms.join("sb-5")).unwrap();
         std::fs::create_dir_all(vms.join("deleted")).unwrap();
-        Sampler::new(100, GAP, Some(Tree { vms: vms.clone() })).sample(
+        Sampler::new(100, GAP, Measure::Cgroups(Tree { vms: vms.clone() })).sample(
             &[view(root.path(), "sb-5", None)],
             &ProcessTable::default(),
             Instant::now(),
@@ -626,7 +630,7 @@ mod tests {
         let mut b = view(root.path(), "b", None);
         b.workspace = "alpha".to_string();
         let a = view(root.path(), "a", None);
-        let snapshot = Sampler::new(100, GAP, None).sample(
+        let snapshot = Sampler::new(100, GAP, Measure::Processes).sample(
             &[a, b],
             &ProcessTable::default(),
             Instant::now(),
@@ -634,5 +638,31 @@ mod tests {
         );
         let ids: Vec<_> = snapshot.sandboxes.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["b", "a"]);
+    }
+
+    #[test]
+    fn without_cgroups_or_processes_a_running_vm_has_no_cpu_or_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = sandbox_dir(root.path(), "sb-6");
+        write_stats(&dir, 100, 70_000, None);
+        let views = [view(root.path(), "sb-6", Some(100))];
+        let mut sampler = Sampler::new(100, GAP, Measure::Nothing);
+        assert!(!sampler.needs_processes(&views), "/proc is not read");
+
+        let snapshot = sampler.sample(&views, &table(&[(100, 1, 10, 100)]), Instant::now(), 70_000);
+        let sandbox = &snapshot.sandboxes[0];
+        assert_eq!(
+            (
+                sandbox.accounting,
+                sandbox.cpu_percent,
+                sandbox.memory_bytes
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            sandbox.vsock_rx_bytes,
+            Some(4000),
+            "the stats file still counts"
+        );
     }
 }
