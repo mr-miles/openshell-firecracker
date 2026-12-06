@@ -31,6 +31,7 @@ openshell-core = { workspace = true, features = ["clap"] }
 openshell-isolation-interface = { workspace = true }
 openshell-sandbox-backend = { workspace = true }
 openshell-otel = { workspace = true, optional = true }
+openshell-supervisor-control = { workspace = true, optional = true }
 
 base64 = { workspace = true, optional = true }
 bollard = { version = "0.20", features = ["ssh"], optional = true }
@@ -65,6 +66,8 @@ zstd = { version = "0.14", optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
 tonic-prost = { workspace = true, optional = true }
+# Shared host supervisor (not in upstream): per-sandbox proxy CA material.
+rcgen = { workspace = true, optional = true }
 
 [features]
 default = ["compute-driver", "telemetry"]
@@ -101,6 +104,8 @@ compute-driver = [
     "dep:axum",
     "dep:tonic-prost",
     "dep:tonic-build",
+    "dep:openshell-supervisor-control",
+    "dep:rcgen",
 ]
 ## Compile in telemetry support (forwards to openshell-core/telemetry). On by
 ## default; build with `--no-default-features` for a telemetry-free VM driver
@@ -119,6 +124,8 @@ defaults-without-telemetry = ["compute-driver"]
 [build-dependencies]
 # Generates the SPIFFE Workload API server stub without protoc.
 tonic-build = { version = "0.14", optional = true }
+# The guest runtime identity is hashed once, at build time (build.rs).
+sha2 = { workspace = true }
 
 [dev-dependencies]
 spiffe = { workspace = true }

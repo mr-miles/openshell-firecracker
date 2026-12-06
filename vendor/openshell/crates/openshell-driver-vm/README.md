@@ -26,6 +26,15 @@ Changes from upstream:
   that attested process. It serves OIDC discovery and JWKS endpoints over HTTP. The server
   stub is generated in `build.rs` without `protoc`. See `src/supervisor_identity/` and
   "Supervisor identity" in the repository README.
+- **Shared supervisor** (off by default, `OPENSHELL_VM_SHARED_SUPERVISOR`). One
+  `openshell-supervisor --mode=shared` process for every sandbox instead of one each. The
+  driver serves the supervisor's private `openshell.supervisor.host.v1` assignment stream
+  itself, on a private Unix socket with a driver-minted token, using
+  `openshell-supervisor-control`'s controller as a one-member pool. Each generation keeps the
+  dedicated runtime-initiated Unix control socket, which the shared supervisor listens on
+  while it hosts the sandbox, so the guest side is unchanged. Needs the fork's supervisor
+  changes (`feat/shared-host-unix/mr-miles`). See `src/shared_supervisor.rs` and "Shared
+  supervisor" in the repository README.
 - **CPU and memory limits.** Upstream ignores a template's `cpu_limit` and `memory_limit`
   (`sandbox create --cpu / --memory`) and reports both limits unsupported. Here they set the
   VM's vCPUs (whole CPUs only, up to `OPENSHELL_VM_MAX_VCPUS`, at most 32) and memory (256 MiB
@@ -58,6 +67,13 @@ Changes from upstream:
   `off`) and `OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET` choose the engine. `DOCKER_HOST`,
   `OPENSHELL_PODMAN_SOCKET` and `podman info` are no longer consulted. See
   `src/local_images.rs`.
+- **Launch bookkeeping (from the fork's `patched` branch, ai-openshell/openshell#6056 and
+  #6057, not yet upstream).** A launch writes its overlay files in one `debugfs` run, the guest
+  runtime identity is hashed at build time, a cached host supervisor is re-hashed only when the
+  file changes, and a cached digest-pinned bootstrap image is resolved without a preparation
+  worker. Adapted here: no mount manifest is written (bind mounts are refused), and the
+  worker is skipped only for a name with a registry host, since those never consult a local
+  engine (see Image sources), so no engine is probed.
 - **Library entry point and sandbox views.** `src/main.rs` is compiled into the library as the
   `cli` module, at its upstream path, and runs as `cli::run(args, extras)`, so a crate built on
   this one can run the same driver with services of its own beside it (`ExtraService`). The

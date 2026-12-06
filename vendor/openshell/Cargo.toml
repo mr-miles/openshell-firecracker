@@ -20,13 +20,14 @@ repository = "https://github.com/NVIDIA/OpenShell"
 # in sync: `mise run driver:check-pin` checks). On a branch, Cargo.lock records the commit;
 # `mise run driver:float` moves it to the branch head, and CI and releases do so first. The
 # host supervisor and guest binaries the driver embeds are built from that commit too.
-openshell-core = { git = "https://github.com/mr-miles/OpenShell", branch = "main", default-features = false }
-openshell-isolation-interface = { git = "https://github.com/mr-miles/OpenShell", branch = "main" }
-openshell-sandbox-backend = { git = "https://github.com/mr-miles/OpenShell", branch = "main" }
-openshell-otel = { git = "https://github.com/mr-miles/OpenShell", branch = "main" }
-openshell-otel-test-support = { git = "https://github.com/mr-miles/OpenShell", branch = "main" }
-openshell-spiffe = { git = "https://github.com/mr-miles/OpenShell", branch = "main" }
-openshell-crypto = { git = "https://github.com/mr-miles/OpenShell", branch = "main", default-features = false, features = ["aws-lc"] }
+openshell-core = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796", default-features = false }
+openshell-isolation-interface = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
+openshell-sandbox-backend = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
+openshell-supervisor-control = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
+openshell-otel = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
+openshell-otel-test-support = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
+openshell-spiffe = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796" }
+openshell-crypto = { git = "https://github.com/mr-miles/OpenShell", rev = "6bf0901383716aa9a3a879dd5fb8ffdf10380796", default-features = false, features = ["aws-lc"] }
 # Async runtime
 tokio = { version = "1.53.3", features = ["full"] }
 

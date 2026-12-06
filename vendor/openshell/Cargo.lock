@@ -2510,7 +2510,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2554,7 +2554,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken",
@@ -2609,6 +2609,7 @@ dependencies = [
  "openshell-otel-test-support",
  "openshell-sandbox-backend",
  "openshell-spiffe",
+ "openshell-supervisor-control",
  "opentelemetry",
  "opentelemetry_sdk",
  "polling",
@@ -2639,7 +2640,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "h2",
  "hyper",
@@ -2654,7 +2655,7 @@ dependencies = [
 [[package]]
 name = "openshell-isolation-interface"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "openshell-core",
  "serde",
@@ -2666,7 +2667,7 @@ dependencies = [
 [[package]]
 name = "openshell-ocsf"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "jiff 1.0.3",
  "serde",
@@ -2680,7 +2681,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2712,7 +2713,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel-test-support"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "bytes",
  "http",
@@ -2736,7 +2737,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "miette",
  "noyalib",
@@ -2749,7 +2750,7 @@ dependencies = [
 [[package]]
 name = "openshell-sandbox-backend"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2781,13 +2782,31 @@ dependencies = [
 [[package]]
 name = "openshell-spiffe"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/OpenShell?branch=main#594e6df3cde060608b57779d67160a4ee3414471"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "openshell-supervisor-control"
+version = "0.0.0"
+source = "git+https://github.com/mr-miles/OpenShell?rev=6bf0901383716aa9a3a879dd5fb8ffdf10380796#6bf0901383716aa9a3a879dd5fb8ffdf10380796"
+dependencies = [
+ "openshell-core",
+ "openshell-otel",
+ "openshell-sandbox-backend",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]

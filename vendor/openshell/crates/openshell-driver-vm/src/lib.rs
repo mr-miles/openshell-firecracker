@@ -42,6 +42,8 @@ mod rootfs;
 #[cfg(feature = "compute-driver")]
 pub mod sandbox_storage;
 #[cfg(feature = "compute-driver")]
+mod shared_supervisor;
+#[cfg(feature = "compute-driver")]
 pub mod supervisor_identity;
 mod version;
 

@@ -74,7 +74,8 @@ fn main() -> miette::Result<()> {
                 .map_err(|error| miette::miette!("{error}"))?;
             extras.push(metrics::service(listener, cgroups));
         }
-        cli::run(args.driver, extras).await
+        // The driver's future is large; keep it on the heap, not the stack.
+        Box::pin(cli::run(args.driver, extras)).await
     })
 }
 

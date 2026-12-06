@@ -53,25 +53,15 @@ The guest has no network device.
 ## The vendored driver
 
 `vendor/openshell` holds one crate: OpenShell's VM driver (`openshell-driver-vm`), taken from
-the `main` branch of the fork [mr-miles/OpenShell](https://github.com/mr-miles/OpenShell) (re-synced
-at `594e6df`, which includes release `v0.1.11`) and trimmed. The fork's `main` mirrors upstream
-`main`. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core` and
-friends) are **git dependencies**, not copies, so building needs network access to GitHub.
-
-This repository's `main` **floats** on the head of the fork's `main`: the git dependencies
-name `branch = "main"`, and [`driver/UPSTREAM.env`](driver/UPSTREAM.env) has
-`OPENSHELL_BRANCH=main`. `Cargo.lock` records the commit they resolved to; `mise run
-driver:float` moves it to the current head, and CI (`driver:ci`) and release builds run it
-first, so they always build against the head. The host supervisor and guest sandbox binaries
-the driver embeds are built from that same resolved commit (`driver/resolved-commit.sh`), and
-a release records it in `openshell-commit.txt`. A pin on a specific release or patched branch
-belongs on a trial branch: there, `OPENSHELL_COMMIT` is set instead and every dependency has
-`rev = "<commit>"`. `mise run driver:check-pin` fails if `vendor/openshell/Cargo.toml` and
-`driver/UPSTREAM.env` disagree.
-
-Floating means a change on the fork's `main` reaches this repository's CI without a commit
-here. If that change touches the driver crate, the vendored copy may need re-syncing (below)
-before CI passes again. The changes from upstream are listed in
+the `patched` branch of the fork [mr-miles/OpenShell](https://github.com/mr-miles/OpenShell) at commit
+`6bf0901` (pinned in [`driver/UPSTREAM.env`](driver/UPSTREAM.env)) and trimmed. That branch is OpenShell
+pre-release `v0.1.12-pre.3` plus changes not yet merged upstream: the VM driver
+perf changes of ai-openshell/openshell#6056 and #6057 (fewer `debugfs` runs, hashes and worker
+processes per launch), and the shared supervisor host over Unix sockets that the driver's
+[shared supervisor](#shared-supervisor) needs. It is its own cargo workspace. The other OpenShell crates it uses (`openshell-core`
+and friends) are **git dependencies on the same commit**, not copies, so building needs
+network access to GitHub. Unlike `main`, which floats on the fork's `main` (`branch = "main"`), this trial
+branch pins every dependency with `rev`. The changes from upstream are listed in
 [its README](vendor/openshell/crates/openshell-driver-vm/README.md): image `ENV` and
 `WORKDIR`, `OPENSHELL_VM_LAUNCHER_BIN`, image sources ([Image sources](#image-sources)), and the removal of everything Firecracker does not
 use.
@@ -84,11 +74,10 @@ with services of its own beside it. That crate is a member of the vendored works
 ### Compatibility
 
 The supervisor protocol is not stable across OpenShell revisions, so the gateway must come
-from a revision compatible with the one the driver was built from: the fork's `main` at the
-commit in the release's `openshell-commit.txt`, which is not a release. Build the gateway from
-that commit. The nearest release, `v0.1.11`, has the same driver crate as `594e6df` but has not
-been checked as a gateway for it; older ones, `v0.1.10` included, have not been checked either.
-`install.sh` prints
+from a revision compatible with the one in `driver/UPSTREAM.env`, currently the fork's `patched`
+branch at `6bf0901`, which is not a release: build the gateway from that commit (or use the
+`v0.1.12-pre.3` pre-release, its base; the stack changes no gateway protocol). Released gateways,
+`v0.1.11` included, have not been checked against it. `install.sh` prints
 the commit the installed driver was built from and the gateway's reported version, and leaves
 the comparison to you.
 
@@ -468,6 +457,8 @@ The driver's `OPENSHELL_VM_DEFAULT_WORKDIR` (default `/sandbox`) sets the workin
 sandboxes whose image has none ([Image ENV and WORKDIR](#image-env-and-workdir)).
 The driver's `OPENSHELL_VM_SUPERVISOR_IDENTITY*` options (optional, off by default) are in
 [Supervisor identity](#supervisor-identity).
+The driver's `OPENSHELL_VM_SHARED_SUPERVISOR` (default `false`) runs one host supervisor for
+every sandbox; see [Shared supervisor](#shared-supervisor).
 The driver's `OPENSHELL_VM_MAX_VCPUS` and `OPENSHELL_VM_MAX_MEM_MIB` limit what a sandbox can request
 with `--cpu` and `--memory`, and `OPENSHELL_VM_MAX_OVERLAY_DISK_MIB`, `OPENSHELL_VM_FILES_ROOT` and
 `OPENSHELL_VM_FILES_MAX_BYTES` what it can request in its `driver_config`; see
@@ -781,6 +772,48 @@ Limits:
 - This is not SPIRE. There is one trust domain, no federation, no X.509 SVIDs, and the
   attestation knows only the supervisor processes this driver started.
 
+## Shared supervisor
+
+By default every sandbox gets its own host supervisor process, as upstream. Set
+`OPENSHELL_VM_SHARED_SUPERVISOR=true` in the driver's environment to run one supervisor for
+every sandbox on the host instead. This saves one supervisor's memory per sandbox. It is
+experimental and off by default.
+
+The gateway needs no change: it sees the same per-sandbox supervisor sessions as with dedicated
+supervisors. OpenShell's own shared supervisor topology is Kubernetes-only, because the gateway
+hands out sandboxes only to an in-process driver. So here the driver does that part itself:
+
+- On the first launch, the driver starts `openshell-supervisor --mode=shared` and serves the
+  supervisor's private assignment stream on a Unix socket in its private socket directory. It
+  accepts only its own uid and a token it mints and renews in a file. The supervisor dials the
+  gateway itself for every sandbox session, with the gateway's CA (`guest_tls_ca`) when the
+  gateway uses TLS.
+- Each launch hands the supervisor that generation's launch credentials (the ones a dedicated
+  supervisor receives). The supervisor listens on the VM's control socket while it hosts the
+  sandbox, as a dedicated supervisor does, so the guest side is unchanged.
+- Stopping a sandbox asks the supervisor to stop it and waits until the supervisor lets go of
+  it, which removes the control socket, or until the usual shutdown grace runs out. Then it
+  stops the VM.
+
+This needs a supervisor that can dial a `unix:` assignment endpoint and serve a sandbox on its
+own socket. Those changes are not upstream yet (fork branch
+`feat/shared-host-unix/mr-miles`). Without them every launch with the shared supervisor
+fails, so leave it off unless the pinned OpenShell revision includes them.
+
+Limits:
+
+- **No failover.** Moving a running sandbox to another supervisor needs a takeover grant signed
+  by the gateway. If the shared supervisor exits, every VM it supervised fails with
+  `ProcessExited`, as one would whose dedicated supervisor exited. The driver starts a new
+  supervisor for later launches.
+- At most 256 sandboxes per driver.
+- It cannot be combined with supervisor identity (`OPENSHELL_VM_SUPERVISOR_IDENTITY`), the
+  network supervisor additional CA, or an upstream proxy. The driver refuses to start with
+  any of them.
+- Agent traces are not relayed: the upstream shared supervisor has no per-sandbox collector yet.
+- Its logs and token are under `<state dir>/shared-supervisor/`: `supervisor.log`,
+  `supervisor.err.log` and `token`.
+
 ## Sandbox metrics
 
 The driver can serve every sandbox's CPU, memory, disk and vsock figures, for the OpenShell
@@ -848,8 +881,9 @@ launch, and one not rewritten for 10 seconds.
 - No virtiofs bind mounts and no GPU passthrough on Firecracker. A sandbox that asks for
   either is rejected at validation, not ignored. To get host files into a guest, use
   [`driver_config.files`](#per-sandbox-cpu-memory-disk-size-and-files), which copies them in.
-- `[openshell.supervisor.network].additional_ca_bundle` and the shared supervisor pool
-  are rejected by the gateway for any external driver.
+- `[openshell.supervisor.network].additional_ca_bundle` and the gateway's shared supervisor
+  pool are rejected by the gateway for any external driver. The driver has its own
+  [shared supervisor](#shared-supervisor).
 - Rootfs tar uploads need the driver and gateway on the same filesystem and UID.
 - `openshell-gateway config preflight` skips host-tool checks for an external driver;
   `openshell-firecracker-launcher check` covers the Firecracker ones.
