@@ -132,11 +132,11 @@ elif [ "$(id -u)" -eq 0 ] && [ "$DO_CONFIG" -eq 1 ]; then
 fi
 
 LAUNCHER_ASSET="openshell-firecracker-launcher-$ARCH-linux.tar.gz"
-# The driver is the one vendored in this repository (vendor/openshell), built from the
-# OpenShell revision named in openshell-commit.txt.
+# The driver is openshell-driver-firecracker, built on the VM driver vendored in this
+# repository (vendor/openshell) from the OpenShell revision named in openshell-commit.txt.
 DRIVER_ASSET=""
 if [ "$DO_BINARIES" -eq 1 ] && [ "$DRIVER" -eq 1 ]; then
-    DRIVER_ASSET="openshell-driver-vm-$ARCH-linux.tar.gz"
+    DRIVER_ASSET="openshell-driver-firecracker-$ARCH-linux.tar.gz"
 fi
 # The guest kernel is built by the release workflow, so nothing here compiles one.
 KERNEL_ASSET=""
@@ -156,7 +156,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
             say "Install:  $PREFIX/bin/firecracker"
         fi
         say "Install:  $LIBEXEC/openshell-firecracker-launcher"
-        [ -z "$DRIVER_ASSET" ] || say "Install:  $LIBEXEC/openshell-driver-vm"
+        [ -z "$DRIVER_ASSET" ] || say "Install:  $LIBEXEC/openshell-driver-firecracker"
         [ -z "$KERNEL_ASSET" ] || say "Install:  $LIBEXEC/vmlinux"
         if apparmor_restricts_userns; then
             say "Install:  /etc/apparmor.d/openshell-firecracker-launcher (needs root; this host restricts user namespaces)"
@@ -228,8 +228,14 @@ install_binaries() {
     install -m 0755 "$TMP/bin/openshell-firecracker-launcher" "$LIBEXEC/openshell-firecracker-launcher"
     say "installed $LIBEXEC/openshell-firecracker-launcher"
     if [ -n "$DRIVER_ASSET" ]; then
-        install -m 0755 "$TMP/bin/openshell-driver-vm" "$LIBEXEC/openshell-driver-vm"
-        say "installed $LIBEXEC/openshell-driver-vm"
+        install -m 0755 "$TMP/bin/openshell-driver-firecracker" "$LIBEXEC/openshell-driver-firecracker"
+        say "installed $LIBEXEC/openshell-driver-firecracker"
+        # Releases before the driver was renamed installed it as openshell-driver-vm. A
+        # unit from then still runs that file, so it is left in place.
+        if [ -e "$LIBEXEC/openshell-driver-vm" ]; then
+            say "note: $LIBEXEC/openshell-driver-vm is from an older release. The service unit now"
+            say "      runs openshell-driver-firecracker; remove the old file once yours does too."
+        fi
         warn_if_gateway_differs
     fi
     if [ -n "$KERNEL_ASSET" ]; then

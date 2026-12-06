@@ -3,7 +3,9 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/openshell-driver-vm"]
+# The plugin's Firecracker driver builds on the vendored crate and lives outside vendor/;
+# it is a member so the two share this lockfile.
+members = ["crates/openshell-driver-vm", "../../crates/openshell-driver-firecracker"]
 
 [workspace.package]
 version = "0.0.0"

@@ -1,3 +1,4 @@
+| Sandbox metrics | Unit tests of the `/proc` parsing, the sampler (CPU between readings, stale launcher files ignored), the SSE stream and its loopback and `Host` checks, and the launcher's byte counting and stats file. Not run against a real VM |
 # OpenShell Firecracker plugin
 
 Run OpenShell sandboxes as Firecracker microVMs. The gateway is not modified.
@@ -23,7 +24,7 @@ a SPIRE agent ([Supervisor identity](#supervisor-identity)).
 ## How it works
 
 ```
- openshell-gateway ──gRPC over Unix socket──▶ openshell-driver-vm   (vendored; external service)
+ openshell-gateway ──gRPC over Unix socket──▶ openshell-driver-firecracker   (external service)
                                                   │ for every VM: run the launcher
                                                   ▼
                                         openshell-firecracker-launcher   (this plugin)
@@ -32,6 +33,11 @@ a SPIRE agent ([Supervisor identity](#supervisor-identity)).
  host supervisor ◀──── bridge ◀──── Firecracker ◀──vsock── guest (openshell-sandbox)
 ```
 
+- The driver (`openshell-driver-firecracker`, in `crates/`) is OpenShell's VM driver, vendored
+  in `vendor/openshell` and used as a library, plus what only Firecracker has: so far the
+  [sandbox metrics](#sandbox-metrics) endpoint. The vendored part keeps to what any VM backend
+  needs; Firecracker-specific code goes in `crates/openshell-driver-firecracker` or the
+  launcher.
 - The driver does the control-plane work: images, overlays, Stop/Start generations, launch
   authentication, the host supervisor, policy. It boots no VMM itself.
 - For each VM, and for image preparation, it runs its launcher with `--internal-run-vm`
@@ -57,6 +63,11 @@ network access to GitHub. The changes from upstream are listed in
 use. The host supervisor and guest sandbox binaries the driver embeds are built from the same
 pinned commit when a release is made. `mise run driver:check-pin` fails if the revision in
 `vendor/openshell/Cargo.toml` and the one in `driver/UPSTREAM.env` differ.
+
+The binary is not the vendored crate's own `openshell-driver-vm` but
+`crates/openshell-driver-firecracker`, which runs it through `openshell_driver_vm::cli::run`
+with services of its own beside it. That crate is a member of the vendored workspace
+(outside `vendor/`), so both share one lockfile and one set of OpenShell pins.
 
 ### Compatibility
 
@@ -338,7 +349,8 @@ a release.
     /usr/local/libexec/openshell-firecracker/openshell-firecracker-launcher
   ```
 
-- **The driver** (`vendor/openshell`). Checking it needs only Rust (`mise run driver:ci`).
+- **The driver** (`crates/openshell-driver-firecracker` on `vendor/openshell`). Checking it
+  needs only Rust (`mise run driver:ci`).
   Building a release driver also stages the runtime it embeds: the host supervisor, guest
   sandbox and guest init, built from the OpenShell commit in `driver/UPSTREAM.env` with that
   commit's own bundling script, plus umoci. That needs `mise`, `git`, `zstd` and `curl`; it
@@ -347,9 +359,9 @@ a release.
 
   ```shell
   mise run driver:package
-  tar -xzf dist/openshell-driver-vm-$(uname -m)-linux.tar.gz -C dist
-  sudo install -D dist/openshell-driver-vm \
-    /usr/local/libexec/openshell-firecracker/openshell-driver-vm
+  tar -xzf dist/openshell-driver-firecracker-$(uname -m)-linux.tar.gz -C dist
+  sudo install -D dist/openshell-driver-firecracker \
+    /usr/local/libexec/openshell-firecracker/openshell-driver-firecracker
   ```
 
   Use this driver, not OpenShell's packaged `openshell-driver-vm`: that one cannot run the
@@ -445,6 +457,8 @@ sets when unused image disks are removed; see [Image cache cleanup](#image-cache
 The driver's `OPENSHELL_VM_LOCAL_IMAGE_SOURCE` (default `auto`) and
 `OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET` choose where image names without a registry host
 come from; see [Image sources](#image-sources).
+The driver's `OPENSHELL_VM_FIRECRACKER_METRICS_BIND` (a loopback address; unset is off)
+serves sandbox metrics; see [Sandbox metrics](#sandbox-metrics).
 
 The driver itself needs `OPENSHELL_GRPC_ENDPOINT` (required), `OPENSHELL_VM_TLS_CA` for an
 `https://` endpoint, `OPENSHELL_VM_DRIVER_STATE_DIR`, at least one of
@@ -745,6 +759,48 @@ Limits:
 - This is not SPIRE. There is one trust domain, no federation, no X.509 SVIDs, and the
   attestation knows only the supervisor processes this driver started.
 
+## Sandbox metrics
+
+The driver can serve every sandbox's CPU, memory, disk and network figures, for the
+OpenShell WebUI or other local tools. It is off by default. Set a loopback address in the
+driver's environment (`firecracker-driver.env`) and restart the driver:
+
+```shell
+OPENSHELL_VM_FIRECRACKER_METRICS_BIND=127.0.0.1:9620
+```
+
+The endpoint has no authentication, so the driver refuses any address that is not loopback,
+and answers only requests whose `Host` is a loopback name (so a web page cannot read it
+through DNS rebinding). `GET /v1/sandboxes/metrics` is a stream of server-sent events: a
+`metrics` event at once, then one every 2 seconds, each holding every sandbox the driver
+knows about, running or not:
+
+```shell
+curl -N http://127.0.0.1:9620/v1/sandboxes/metrics
+```
+
+```text
+event: metrics
+data: {"sampled_at_ms":1765000000000,"sandboxes":[{"id":"6a1f…","name":"demo","workspace":"default","state":"running","vcpus":2,"cpu_percent":12.5,"memory_bytes":734003200,"memory_limit_bytes":2147483648,"disk_used_bytes":1288490188,"disk_size_bytes":4294967296,"network_rx_bytes":5242880,"network_tx_bytes":1048576,"uptime_secs":3600}]}
+```
+
+Everything is measured on the host; nothing runs in the guest for it:
+
+| Field | Meaning |
+|---|---|
+| `state` | `running` while the VM's launcher runs, else `stopped`, `deleting`, or why it is not running (`Starting`, `ProcessExited`, ...). Whether the workload is ready is the gateway's to say |
+| `cpu_percent` | CPU used by the VM's launcher, jail and Firecracker processes since the previous reading, as a percentage of one host core (as `docker stats` reports it). Absent on a VM's first reading |
+| `memory_bytes`, `memory_limit_bytes` | Resident memory of those processes (mostly the guest memory the VM has touched) and the VM's configured memory |
+| `disk_used_bytes`, `disk_size_bytes` | The writable overlay disk: bytes allocated on the host, and the disk's size. Reported for stopped sandboxes too |
+| `network_rx_bytes`, `network_tx_bytes` | Bytes to and from the guest since the VM started. The guest has no network device: everything it sends or receives crosses the launcher's vsock bridge, which counts it. This includes OpenShell's own traffic with the guest (the supervisor session, exec), not only the workload's connections |
+| `vcpus`, `uptime_secs` | The VM's vCPUs and time since its launcher started |
+
+A figure that cannot be measured at that moment (a stopped VM's CPU, for instance) is left
+out. Process counts are not reported: only the guest knows them.
+
+The network and size figures come from a file each launcher keeps up to date in its sandbox's
+state directory (`firecracker-stats.json`); CPU and memory come from `/proc`.
+
 ## What does not work
 
 - No virtiofs bind mounts and no GPU passthrough on Firecracker. A sandbox that asks for
@@ -779,6 +835,9 @@ Limits:
   `OPENSHELL_VM_MAX_OVERLAY_DISK_MIB`. Put only what all sandbox users may see in the files
   root, and keep the maximum within the host's free space: overlays are sparse, so the host
   disk fills only as guests write, but it can fill.
+- The sandbox metrics endpoint, when enabled, has no authentication: any local user or
+  process that can reach the loopback port sees every sandbox's name, workspace and resource
+  use. It is off unless `OPENSHELL_VM_FIRECRACKER_METRICS_BIND` is set.
 
 ## Verification status
 
