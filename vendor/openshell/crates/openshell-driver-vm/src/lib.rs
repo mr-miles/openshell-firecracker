@@ -11,6 +11,14 @@ compile_error!(
      build a telemetry-free VM driver with `--no-default-features --features defaults-without-telemetry`"
 );
 
+// Lets the `cli` module below keep upstream's `openshell_driver_vm::` paths unchanged.
+extern crate self as openshell_driver_vm;
+
+// Upstream's binary entry point, kept at its upstream path so pin updates merge
+// into the same file; the binary is src/bin/openshell-driver-vm.rs.
+#[cfg(feature = "compute-driver")]
+#[path = "main.rs"]
+pub mod cli;
 #[cfg(feature = "compute-driver")]
 pub mod driver;
 #[cfg(feature = "compute-driver")]
@@ -38,7 +46,7 @@ pub mod supervisor_identity;
 mod version;
 
 #[cfg(feature = "compute-driver")]
-pub use driver::{VmDriver, VmDriverConfig};
+pub use driver::{SandboxView, VmDriver, VmDriverConfig};
 #[cfg(feature = "compute-driver")]
 pub use lifecycle::{
     ExtensionCapabilities, ExtensionDescriptor, GuestInitDropin, LaunchAbortReason, LaunchPlan,

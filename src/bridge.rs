@@ -36,9 +36,21 @@ const MAX_RELAYS: usize = 64;
 /// Bytes moved per read in each direction.
 const RELAY_BUFFER: usize = 64 * 1024;
 
+/// Bytes the bridge has relayed, per direction, since it started. Relays add
+/// to these as they copy, so a reader sees live totals, not only the bytes of
+/// connections that have closed.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    /// Bytes from the guest to the supervisor.
+    pub from_guest: AtomicU64,
+    /// Bytes from the supervisor to the guest.
+    pub to_guest: AtomicU64,
+}
+
 /// State shared by the accept loop and every relay of one bridge.
 struct Bridge {
     target: PathBuf,
+    traffic: Arc<Traffic>,
     active: AtomicUsize,
     next_id: AtomicU64,
     /// A refusal at [`MAX_RELAYS`] was logged; cleared when a relay is
@@ -50,11 +62,13 @@ struct Bridge {
     unreachable: AtomicBool,
 }
 
-/// Accept connections on `listener` and relay each to the socket at `target`.
-/// The thread runs until the process exits.
-pub fn serve(listener: UnixListener, target: PathBuf) -> JoinHandle<()> {
+/// Accept connections on `listener` and relay each to the socket at `target`,
+/// adding the bytes relayed to `traffic`. The thread runs until the process
+/// exits.
+pub fn serve(listener: UnixListener, target: PathBuf, traffic: Arc<Traffic>) -> JoinHandle<()> {
     let bridge = Arc::new(Bridge {
         target,
+        traffic,
         active: AtomicUsize::new(0),
         next_id: AtomicU64::new(1),
         saturated: AtomicBool::new(false),
@@ -123,8 +137,9 @@ fn relay(id: u64, guest: UnixStream, bridge: &Bridge) {
         "vsock relay {id}: opened to {}",
         bridge.target.display()
     ));
+    let traffic = bridge.traffic.clone();
     let upstream = std::thread::spawn(move || {
-        let (bytes, end) = pump(&mut guest_reader, &mut host_writer);
+        let (bytes, end) = pump(&mut guest_reader, &mut host_writer, &traffic.from_guest);
         log_end(
             id,
             Direction::GuestToSupervisor,
@@ -135,7 +150,11 @@ fn relay(id: u64, guest: UnixStream, bridge: &Bridge) {
         let _ = host_writer.shutdown(Shutdown::Write);
     });
     let (mut host_reader, mut guest_writer) = (host, guest);
-    let (bytes, end) = pump(&mut host_reader, &mut guest_writer);
+    let (bytes, end) = pump(
+        &mut host_reader,
+        &mut guest_writer,
+        &bridge.traffic.to_guest,
+    );
     log_end(
         id,
         Direction::SupervisorToGuest,
@@ -187,9 +206,10 @@ enum End {
 }
 
 /// Copy from `from` to `to` until `from` ends or either side fails. Returns
-/// the bytes delivered to `to` and how the copy ended. Unlike `io::copy`,
-/// this keeps the count on error and says which side failed.
-fn pump(from: &mut impl Read, to: &mut impl Write) -> (u64, End) {
+/// the bytes delivered to `to` and how the copy ended, and adds each delivery
+/// to `counter` as it happens. Unlike `io::copy`, this keeps the count on
+/// error and says which side failed.
+fn pump(from: &mut impl Read, to: &mut impl Write, counter: &AtomicU64) -> (u64, End) {
     let mut buffer = vec![0_u8; RELAY_BUFFER];
     let mut delivered = 0_u64;
     loop {
@@ -203,6 +223,7 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> (u64, End) {
             return (delivered, End::Write(error));
         }
         delivered += read as u64;
+        counter.fetch_add(read as u64, Ordering::Relaxed);
     }
 }
 
@@ -285,13 +306,30 @@ mod tests {
             stream.write_all(&buf.to_ascii_uppercase()).unwrap();
         });
 
-        serve(UnixListener::bind(&bridge).unwrap(), target);
+        let traffic = Arc::new(Traffic::default());
+        serve(
+            UnixListener::bind(&bridge).unwrap(),
+            target,
+            traffic.clone(),
+        );
 
         let mut guest = UnixStream::connect(&bridge).unwrap();
         guest.write_all(b"hello").unwrap();
         let mut reply = [0u8; 5];
         guest.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"HELLO");
+        // A relay counts just after it writes, so wait briefly for the count.
+        let counted = || {
+            (
+                traffic.from_guest.load(Ordering::Relaxed),
+                traffic.to_guest.load(Ordering::Relaxed),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while counted() != (5, 5) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(counted(), (5, 5));
     }
 
     #[test]
@@ -301,6 +339,7 @@ mod tests {
         serve(
             UnixListener::bind(&bridge).unwrap(),
             dir.path().join("absent.sock"),
+            Arc::default(),
         );
 
         let mut guest = UnixStream::connect(&bridge).unwrap();
@@ -322,7 +361,7 @@ mod tests {
         let supervisor = UnixListener::bind(&target).unwrap();
         std::thread::spawn(move || drop(supervisor.accept().unwrap()));
 
-        serve(UnixListener::bind(&bridge).unwrap(), target);
+        serve(UnixListener::bind(&bridge).unwrap(), target, Arc::default());
 
         let mut guest = UnixStream::connect(&bridge).unwrap();
         let mut buf = [0u8; 1];
@@ -332,8 +371,10 @@ mod tests {
     #[test]
     fn a_clean_close_is_an_eof_with_the_bytes_delivered() {
         let mut sink = Vec::new();
-        let (bytes, end) = pump(&mut &b"twelve bytes"[..], &mut sink);
+        let counter = AtomicU64::new(0);
+        let (bytes, end) = pump(&mut &b"twelve bytes"[..], &mut sink, &counter);
         assert_eq!(bytes, 12);
+        assert_eq!(counter.load(Ordering::Relaxed), 12);
         assert!(matches!(end, End::Eof), "{end:?}");
         assert_eq!(sink, b"twelve bytes");
     }
@@ -361,6 +402,7 @@ mod tests {
         let (bytes, end) = pump(
             &mut Failing(io::ErrorKind::ConnectionReset),
             &mut Vec::new(),
+            &AtomicU64::new(0),
         );
         assert_eq!(bytes, 0);
         assert!(
@@ -372,7 +414,11 @@ mod tests {
             "reading from the guest failed: connection reset"
         );
 
-        let (bytes, end) = pump(&mut &b"data"[..], &mut Failing(io::ErrorKind::BrokenPipe));
+        let (bytes, end) = pump(
+            &mut &b"data"[..],
+            &mut Failing(io::ErrorKind::BrokenPipe),
+            &AtomicU64::new(0),
+        );
         assert_eq!(bytes, 0, "nothing was delivered");
         assert!(matches!(end, End::Write(_)), "{end:?}");
         assert_eq!(
@@ -398,7 +444,11 @@ mod tests {
             }
         }
         let mut sink = Vec::new();
-        let (bytes, end) = pump(&mut InterruptOnce(false, b"abc"), &mut sink);
+        let (bytes, end) = pump(
+            &mut InterruptOnce(false, b"abc"),
+            &mut sink,
+            &AtomicU64::new(0),
+        );
         assert_eq!((bytes, sink.as_slice()), (3, &b"abc"[..]));
         assert!(matches!(end, End::Eof), "{end:?}");
     }
