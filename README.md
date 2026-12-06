@@ -478,7 +478,9 @@ The driver's `OPENSHELL_VM_LOCAL_IMAGE_SOURCE` (default `auto`) and
 `OPENSHELL_VM_LOCAL_IMAGE_SOURCE_SOCKET` choose where image names without a registry host
 come from; see [Image sources](#image-sources).
 The driver's `OPENSHELL_VM_FIRECRACKER_METRICS_BIND` (a loopback address; unset is off)
-serves sandbox metrics; see [Sandbox metrics](#sandbox-metrics).
+serves sandbox metrics, and its `OPENSHELL_VM_FIRECRACKER_CGROUPS` (`on` or `off`, default `off`)
+measures them from a cgroup per VM; see [Sandbox metrics](#sandbox-metrics) and
+[VM cgroups](#vm-cgroups).
 
 The driver itself needs `OPENSHELL_GRPC_ENDPOINT` (required), `OPENSHELL_VM_TLS_CA` for an
 `https://` endpoint, `OPENSHELL_VM_DRIVER_STATE_DIR`, at least one of
@@ -823,16 +825,17 @@ out. Process counts are not reported: only the guest knows them.
 
 ### VM cgroups
 
-With `Delegate=yes` in the driver's systemd unit (the example unit has it), each sandbox VM
-gets a cgroup of its own, and CPU, memory and block I/O come from the kernel's accounting for
-it. The driver moves itself into `driver/` under its service cgroup and creates `vms/`; each
-launcher creates `vms/<sandbox id>` and joins it before starting the VM, so the jail and
-Firecracker are in it too. Nothing is limited: the cgroups only measure. The driver removes a
-VM's cgroup once it is empty.
+With `OPENSHELL_VM_FIRECRACKER_CGROUPS=on`, each sandbox VM gets a cgroup of its own, and CPU,
+memory and block I/O come from the kernel's accounting for it. `on` assumes the driver's cgroup
+is delegated to it, so set it only with `Delegate=yes` in the driver's systemd unit; the
+example unit sets both. The driver moves itself into `driver/` under its service cgroup and
+creates `vms/`; each launcher creates `vms/<sandbox id>` and joins it before starting the VM,
+so the jail and Firecracker are in it too. Nothing is limited: the cgroups only measure. The
+driver removes a VM's cgroup once it is empty.
 
-Without delegation (no systemd, a systemd older than 251, which does not mark delegated
-cgroups, or a driver started by hand) the driver logs why and reads `/proc` instead
-(`accounting: processes`). VM cgroups are set up only when the metrics endpoint is on.
+With `off` (the default), figures come from `/proc` (`accounting: processes`). With `on` but
+no delegation, setting up fails; the driver logs a warning saying why and uses `/proc` too.
+VM cgroups are set up only when the metrics endpoint is on.
 
 Each launcher keeps a file in its sandbox's state directory (`firecracker-stats.json`) with
 its vsock byte counts, the VM's size and its cgroup. The driver ignores a file from an earlier

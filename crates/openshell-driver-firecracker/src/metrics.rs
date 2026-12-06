@@ -73,8 +73,10 @@ pub async fn bind(addr: SocketAddr) -> Result<TcpListener, String> {
 pub enum Cgroups {
     /// VM cgroups live under this tree.
     Delegated(Tree),
-    /// Not delegated, or preparing failed: figures come from `/proc`.
-    Unavailable(String),
+    /// Turned off: figures come from `/proc`.
+    Off,
+    /// Turned on, but preparing failed (this is why): figures come from `/proc`.
+    Failed(String),
 }
 
 /// The service to run beside the driver.
@@ -89,8 +91,12 @@ pub fn service(listener: TcpListener, cgroups: Cgroups) -> ExtraService {
                     tracing::info!(vms = %tree.vms.display(), "sandbox VMs get cgroups of their own");
                     Some(tree)
                 }
-                Cgroups::Unavailable(reason) => {
-                    tracing::info!(%reason, "no VM cgroups; sandbox metrics come from /proc");
+                Cgroups::Off => {
+                    tracing::info!("VM cgroups are off; sandbox metrics come from /proc");
+                    None
+                }
+                Cgroups::Failed(reason) => {
+                    tracing::warn!(%reason, "VM cgroups could not be set up; sandbox metrics come from /proc");
                     None
                 }
             };
