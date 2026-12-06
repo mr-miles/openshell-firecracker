@@ -21,7 +21,7 @@ use tracing::info;
 #[command(name = "openshell-driver-vm")]
 #[command(version = VERSION)]
 #[allow(clippy::struct_excessive_bools)]
-struct Args {
+pub struct Args {
     /// VM launcher executable the driver runs for every VM (required). The
     /// launcher receives the driver's `--internal-run-vm` flags.
     #[arg(long, env = "OPENSHELL_VM_LAUNCHER_BIN")]
@@ -319,9 +319,26 @@ struct Args {
     local_image_source_socket: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+impl Args {
+    /// Whether this process is an image-preparation worker, not the driver.
+    ///
+    /// The driver runs its own binary as the worker, so a crate built on this
+    /// one must not start its own services (listeners, cgroup setup) there.
+    pub fn is_internal_worker(&self) -> bool {
+        self.internal_prepare_image.is_some()
+    }
+}
+
+/// A service started beside the compute driver, with a handle to it.
+///
+/// An extra listener, for instance. It runs until it returns or the driver
+/// exits; set up anything that can fail (binding a port) before calling
+/// [`run`].
+pub type ExtraService = Box<dyn FnOnce(VmDriver) -> futures::future::BoxFuture<'static, ()> + Send>;
+
+/// Run the VM compute driver with `args` until it is shut down, with
+/// `extras` running beside it.
+pub async fn run(args: Args, extras: Vec<ExtraService>) -> Result<()> {
     if let Some(request) = args.internal_prepare_image {
         openshell_driver_vm::driver::run_image_preparation_worker(&request)
             .await
@@ -442,6 +459,11 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    let extra_tasks: Vec<_> = extras
+        .into_iter()
+        .map(|service| tokio::spawn(service(driver.clone())))
+        .collect();
+
     let socket_cleanup = driver.clone();
     // On SIGTERM or Ctrl-C, stop every VM in order before the server drains,
     // so a restart of the driver service relaunches the sandboxes instead of
@@ -486,6 +508,9 @@ async fn main() -> Result<()> {
     socket_cleanup.remove_socket_root();
     if let Some(server) = jwks_server {
         server.abort();
+    }
+    for task in extra_tasks {
+        task.abort();
     }
     result
 }
@@ -790,6 +815,17 @@ mod tests {
         assert!(!args.upstream_proxy_auth_allow_insecure);
         assert!(!args.upstream_proxy_connect_by_hostname);
         assert!(args.upstream_proxy_ca_bundle.is_none());
+    }
+
+    #[test]
+    fn the_image_preparation_worker_is_told_apart_from_the_driver() {
+        assert!(!Args::parse_from(["openshell-driver-vm"]).is_internal_worker());
+        let worker = Args::parse_from([
+            "openshell-driver-vm",
+            "--internal-prepare-image",
+            "/state/images/preparations/request.json",
+        ]);
+        assert!(worker.is_internal_worker());
     }
 
     #[test]
