@@ -14,7 +14,13 @@ compile_error!(
 #[cfg(feature = "allocation-tracking")]
 pub mod allocation_tracking;
 
+// Lets that module keep upstream's `openshell_driver_vm::` paths unchanged.
+extern crate self as openshell_driver_vm;
+
+// Upstream's binary entry point, kept at its upstream path so pin updates merge
+// into the same file; the binary is src/bin/openshell-driver-vm.rs.
 #[cfg(feature = "compute-driver")]
+#[path = "main.rs"]
 pub mod cli;
 #[cfg(feature = "compute-driver")]
 pub mod driver;
