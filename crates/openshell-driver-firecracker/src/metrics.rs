@@ -28,15 +28,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures::future::BoxFuture;
-use openshell_driver_vm::VmDriver;
-use openshell_driver_vm::cli::ExtraService;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
 use crate::cgroup::Tree;
 use crate::procfs::ProcessTable;
 use crate::sample::{Measure, Sampler, Snapshot};
+use crate::view::ViewSource;
 
 /// The endpoint's path.
 pub const PATH: &str = "/v1/sandboxes/metrics";
@@ -80,50 +78,46 @@ pub enum Cgroups {
     Failed(String),
 }
 
-/// The service to run beside the driver.
+/// Serve the readings on `listener` until the process ends.
 ///
-/// It samples every [`INTERVAL`] while a client is connected and serves the
-/// readings on `listener`.
-pub fn service(listener: TcpListener, cgroups: Cgroups) -> ExtraService {
-    Box::new(move |driver: VmDriver| -> BoxFuture<'static, ()> {
-        Box::pin(async move {
-            let measure = match cgroups {
-                Cgroups::Delegated(tree) => {
-                    tracing::info!(vms = %tree.vms.display(), "sandbox VMs get cgroups of their own");
-                    Measure::Cgroups(tree)
-                }
-                Cgroups::Off => {
-                    tracing::info!("VM cgroups are off; CPU and memory figures come from /proc");
-                    Measure::Processes
-                }
-                Cgroups::Failed(reason) => {
-                    tracing::warn!(
-                        %reason,
-                        "VM cgroups could not be set up; sandbox metrics have no CPU, memory or block I/O figures"
-                    );
-                    Measure::Nothing
-                }
-            };
-            if let Ok(addr) = listener.local_addr() {
-                tracing::info!(address = %addr, path = PATH, "Serving sandbox metrics");
-            }
-            let port = listener.local_addr().map_or(0, |addr| addr.port());
-            let (readings, latest) = watch::channel(Arc::new(Snapshot::default()));
-            let wake = Arc::new(Notify::new());
-            let app = router(latest, wake.clone(), port);
-            let server = tokio::spawn(async move {
-                if let Err(error) = axum::serve(listener, app).await {
-                    tracing::error!(%error, "sandbox metrics server failed");
-                }
-            });
-            sample_while_watched(&driver, &readings, &wake, measure).await;
-            server.abort();
-        })
-    })
+/// It samples every [`INTERVAL`] while a client is connected. `views` says which
+/// sandboxes exist and where each one's launcher runs.
+pub async fn serve(listener: TcpListener, cgroups: Cgroups, views: ViewSource) {
+    let measure = match cgroups {
+        Cgroups::Delegated(tree) => {
+            tracing::info!(vms = %tree.vms.display(), "sandbox VMs get cgroups of their own");
+            Measure::Cgroups(tree)
+        }
+        Cgroups::Off => {
+            tracing::info!("VM cgroups are off; CPU and memory figures come from /proc");
+            Measure::Processes
+        }
+        Cgroups::Failed(reason) => {
+            tracing::warn!(
+                %reason,
+                "VM cgroups could not be set up; sandbox metrics have no CPU, memory or block I/O figures"
+            );
+            Measure::Nothing
+        }
+    };
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!(address = %addr, path = PATH, "Serving sandbox metrics");
+    }
+    let port = listener.local_addr().map_or(0, |addr| addr.port());
+    let (readings, latest) = watch::channel(Arc::new(Snapshot::default()));
+    let wake = Arc::new(Notify::new());
+    let app = router(latest, wake.clone(), port);
+    let server = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::error!(%error, "sandbox metrics server failed");
+        }
+    });
+    sample_while_watched(&views, &readings, &wake, measure).await;
+    server.abort();
 }
 
 async fn sample_while_watched(
-    driver: &VmDriver,
+    views: &ViewSource,
     readings: &watch::Sender<Arc<Snapshot>>,
     wake: &Notify,
     measure: Measure,
@@ -139,7 +133,7 @@ async fn sample_while_watched(
             interval.reset_immediately();
         }
         interval.tick().await;
-        let views = driver.sandbox_views().await;
+        let views = views().await;
         let reading = tokio::task::spawn_blocking(move || {
             let now_ms = now_ms();
             let processes = if sampler.needs_processes(&views) {

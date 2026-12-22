@@ -26,7 +26,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use openshell_driver_vm::SandboxView;
+use crate::view::SandboxView;
 use serde::{Deserialize, Serialize};
 
 use crate::cgroup::{self, Tree};
