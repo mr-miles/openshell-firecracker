@@ -25,6 +25,7 @@ pub mod delegate;
 pub mod envfile;
 pub mod launcher;
 pub mod locate;
+pub mod registry;
 pub mod signals;
 pub mod stats;
 pub mod subids;

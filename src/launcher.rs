@@ -26,6 +26,7 @@ use crate::confine::{Access, Bind, JailSpec, VmmLogLevel};
 use crate::console::pump;
 use crate::envfile;
 use crate::locate;
+use crate::registry;
 use crate::signals::{
     clear_signal_forwarding, describe_exit, die_with_driver, install_signal_forwarding,
     wait_for_child,
@@ -318,6 +319,8 @@ pub fn run(args: &LauncherArgs) -> Result<(), String> {
     let mut socket_dir = None;
     let mut vsock_uds = None;
     let mut stats_writer = None;
+    // Kept until the VM ends: dropping it removes the record the driver reads.
+    let mut registration = None;
     if let (Some(port), Some(target)) = (args.vm_vsock_control_port, &args.vm_vsock_control_socket)
     {
         if !args.vm_vsock_runtime_initiated {
@@ -351,6 +354,8 @@ pub fn run(args: &LauncherArgs) -> Result<(), String> {
             args.vm_mem_mib,
             cgroup,
         ));
+        registration = registry::dir_from_env()
+            .and_then(|dir| registry::register(&dir, &state_dir, std::process::id()));
         vsock_uds = Some(dir.path.join(VSOCK_UDS_NAME));
         socket_dir = Some(dir);
     }
@@ -440,6 +445,7 @@ pub fn run(args: &LauncherArgs) -> Result<(), String> {
     let console =
         pump(streams, console_output).map_err(|error| format!("open console log: {error}"))?;
 
+    let _ = &registration;
     let status = wait_for_child(pid.cast_signed());
     clear_signal_forwarding();
     console.finish();
