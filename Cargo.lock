@@ -2898,7 +2898,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openshell-container-runtime"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/desktop?branch=firecracker%2Fmr-miles-3#921b4bbd2e0a4777050038aaf2348e8ad806df9a"
+source = "git+https://github.com/mr-miles/desktop?branch=firecracker%2Fmr-miles-3#2b2664cfb25636de4dcf142a8d03187ec7ad4014"
 dependencies = [
  "nix 0.29.0",
  "openshell-core",
@@ -2910,7 +2910,7 @@ dependencies = [
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2954,7 +2954,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken",
@@ -2992,7 +2992,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-launch"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "http",
  "prost",
@@ -3008,7 +3008,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-sdk"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "http",
  "libc",
@@ -3027,7 +3027,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-vm"
 version = "0.0.0"
-source = "git+https://github.com/mr-miles/desktop?branch=firecracker%2Fmr-miles-3#921b4bbd2e0a4777050038aaf2348e8ad806df9a"
+source = "git+https://github.com/mr-miles/desktop?branch=firecracker%2Fmr-miles-3#2b2664cfb25636de4dcf142a8d03187ec7ad4014"
 dependencies = [
  "base64 0.22.1",
  "bollard",
@@ -3075,7 +3075,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "h2",
  "hyper",
@@ -3090,7 +3090,7 @@ dependencies = [
 [[package]]
 name = "openshell-isolation-interface"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "openshell-core",
  "serde",
@@ -3102,7 +3102,7 @@ dependencies = [
 [[package]]
 name = "openshell-ocsf"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "jiff 1.0.3",
  "serde",
@@ -3116,7 +3116,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3150,7 +3150,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "hickory-proto",
  "miette",
@@ -3165,7 +3165,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "miette",
  "noyalib",
@@ -3178,7 +3178,7 @@ dependencies = [
 [[package]]
 name = "openshell-sandbox-backend"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3210,7 +3210,7 @@ dependencies = [
 [[package]]
 name = "openshell-spiffe"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3221,7 +3221,7 @@ dependencies = [
 [[package]]
 name = "openshell-vfio"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell#cc422a58be8d32c3909c9ac1679cb73506bd102e"
+source = "git+https://github.com/ai-openshell/openshell#b6052a17635092513eced8573c75310377bdf6a6"
 dependencies = [
  "serde",
  "serde_json",
