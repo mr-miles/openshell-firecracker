@@ -10,7 +10,7 @@
 # The kernel is Linux $KERNEL_SERIES (latest patch release), configured from
 #   1. Firecracker's own CI guest config for that series (virtio-mmio, vsock, ...),
 #   2. kernel/openshell-firecracker.kconfig (this repository),
-#   3. OpenShell's openshell.kconfig from the vendored driver (vendor/openshell), so it
+#   3. OpenShell's openshell.kconfig from the desktop revision in Cargo.lock, so it
 #      matches the revision the driver is built from (Landlock, seccomp, cgroups,
 #      hardening),
 # then every symbol the last two ask for is asserted in the final .config, because
@@ -48,8 +48,12 @@ done
 [[ "$SERIES" =~ ^[0-9]+\.[0-9]+$ ]] || die "invalid KERNEL_SERIES: $SERIES"
 
 # --- OpenShell's kernel options -------------------------------------------------
-openshell_kconfig="$root/vendor/openshell/crates/openshell-driver-vm/runtime/kernel/openshell.kconfig"
-[ -f "$openshell_kconfig" ] || die "missing $openshell_kconfig"
+desktop_rev="$(grep -m1 -o 'mr-miles/desktop?[^#]*#[0-9a-f]\{40\}' "$root/Cargo.lock" | sed 's/.*#//')"
+[[ "$desktop_rev" =~ ^[0-9a-f]{40}$ ]] || die "no desktop revision in Cargo.lock"
+openshell_kconfig="$(mktemp)"
+curl -fsSL --retry 3 -o "$openshell_kconfig" \
+    "https://raw.githubusercontent.com/mr-miles/desktop/$desktop_rev/crates/openshell-driver-vm/runtime/kernel/openshell.kconfig" ||
+    die "cannot download openshell.kconfig for desktop $desktop_rev"
 
 # --- Which kernel -------------------------------------------------------------
 major="${SERIES%%.*}"
@@ -70,7 +74,7 @@ tarball="linux-$version.tar.xz"
 expected="$(awk -v f="$tarball" '$2 == f { print $1 }' sha256sums.asc | head -n1)"
 [ -n "$expected" ] || die "no checksum for $tarball in sha256sums.asc"
 
-say "Linux $version, Firecracker config from $FIRECRACKER_REF, OpenShell options from the vendored driver"
+say "Linux $version, Firecracker config from $FIRECRACKER_REF, OpenShell options from desktop $desktop_rev"
 
 if [ ! -f "$tarball" ]; then
     curl -fsSL --retry 3 -o "$tarball" "$base_url/$tarball" || die "cannot download $base_url/$tarball"
@@ -112,7 +116,7 @@ install -m 0644 vmlinux "$stage/vmlinux"
 {
     echo "linux $version"
     echo "firecracker-config $FIRECRACKER_REF $base_config"
-    echo "openshell-options vendor/openshell $(sha256sum "$openshell_kconfig" | cut -c1-12)"
+    echo "openshell-options desktop $desktop_rev $(sha256sum "$openshell_kconfig" | cut -c1-12)"
 } > "$stage/kernel-version.txt"
 tar -czf "$OUT/openshell-firecracker-kernel-$ARCH-linux.tar.gz" -C "$stage" vmlinux kernel-version.txt
 say "Wrote $OUT/openshell-firecracker-kernel-$ARCH-linux.tar.gz ($(du -h "$stage/vmlinux" | cut -f1) uncompressed)"

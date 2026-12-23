@@ -146,8 +146,8 @@ elif [ "$(id -u)" -eq 0 ] && [ "$DO_CONFIG" -eq 1 ]; then
 fi
 
 LAUNCHER_ASSET="openshell-firecracker-launcher-$ARCH-linux.tar.gz"
-# The driver is openshell-driver-firecracker, built on the VM driver vendored in this
-# repository (vendor/openshell) from the OpenShell revision named in openshell-commit.txt.
+# The driver is openshell-driver-firecracker, built on the VM driver library from the desktop
+# fork, with the OpenShell revision named in openshell-commit.txt.
 DRIVER_ASSET=""
 if [ "$DO_BINARIES" -eq 1 ] && [ "$DRIVER" -eq 1 ]; then
     DRIVER_ASSET="openshell-driver-firecracker-$ARCH-linux.tar.gz"
