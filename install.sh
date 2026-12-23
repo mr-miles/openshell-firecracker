@@ -388,8 +388,11 @@ fetch_openshell_binary() {
     else
         base="https://github.com/$OPENSHELL_REPO/releases/download/$tag"
     fi
-    curl -fsSL --retry 3 -o "$TMP/$asset" "$base/$asset" || die "download failed: $base/$asset"
-    curl -fsSL --retry 3 -o "$TMP/$sums" "$base/$sums" || die "download failed: $base/$sums"
+    # A release that is not there (a pre-release tag has no GitHub release) is not fatal: the
+    # driver and kernel are installed, and the caller says what to do.
+    curl -fsSL --retry 3 -o "$TMP/$asset" "$base/$asset" \
+        && curl -fsSL --retry 3 -o "$TMP/$sums" "$base/$sums" \
+        || { say "warning: could not download $base/$asset" >&2; return 1; }
     line="$(grep -F -- "  $asset" "$TMP/$sums" | head -n1 || true)"
     [ -n "$line" ] || die "no checksum for $asset in $sums"
     (cd "$TMP" && printf '%s\n' "$line" | sha256sum -c --quiet -) || die "checksum mismatch: $asset"
@@ -416,13 +419,20 @@ install_openshell_runtime() {
     fi
     [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre\.[0-9]+)?$ ]] || die "invalid --openshell-version: $tag"
     say "installing the OpenShell guest sandbox and supervisor from release $tag"
+    local failed=0
     if [ -z "$SANDBOX_RUNTIME" ]; then
         fetch_openshell_binary "$tag" "openshell-sandbox-$ARCH-unknown-linux-musl.tar.gz" \
-            openshell-sandbox-checksums-sha256.txt openshell-sandbox
+            openshell-sandbox-checksums-sha256.txt openshell-sandbox || failed=1
     fi
-    if [ -z "$SUPERVISOR_BIN" ]; then
+    if [ -z "$SUPERVISOR_BIN" ] && [ "$failed" -eq 0 ]; then
         fetch_openshell_binary "$tag" "openshell-supervisor-$ARCH-unknown-linux-gnu.tar.gz" \
-            openshell-supervisor-checksums-sha256.txt openshell-supervisor
+            openshell-supervisor-checksums-sha256.txt openshell-supervisor || failed=1
+    fi
+    if [ "$failed" -ne 0 ]; then
+        say "warning: OpenShell $tag publishes no sandbox and supervisor assets. A pre-release tag" >&2
+        say "         has no GitHub release. The final release of the same version has them:" >&2
+        say "         rerun with --openshell-version ${tag%%-pre.*} to use it, but its supervisor" >&2
+        say "         may not speak your pre-release gateway's protocol exactly. Or pass the paths." >&2
     fi
 }
 
