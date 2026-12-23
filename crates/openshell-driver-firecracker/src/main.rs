@@ -15,6 +15,7 @@ use std::sync::Arc;
 use clap::{Parser, ValueEnum};
 use miette::{IntoDiagnostic, Result};
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
+use openshell_driver_firecracker::capabilities::EnforcesResourceLimits;
 use openshell_driver_firecracker::cgroup;
 use openshell_driver_firecracker::metrics::{self, Cgroups};
 use openshell_driver_firecracker::view::{self, REGISTRY_ENV, ViewSource};
@@ -175,7 +176,9 @@ async fn serve(driver: VmDriver, listen_mode: ListenMode) -> Result<()> {
     let service = || {
         tonic::transport::Server::builder()
             .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(ComputeDriverServer::new(driver.clone()))
+            .add_service(ComputeDriverServer::new(EnforcesResourceLimits(
+                driver.clone(),
+            )))
     };
     match listen_mode {
         ListenMode::Unix {

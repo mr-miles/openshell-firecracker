@@ -7,11 +7,135 @@
 //! The plugin owns the server, so it makes that declaration itself, around the VM driver,
 //! instead of the VM driver being configured to claim it.
 
-use openshell_core::proto::compute::v1::GetCapabilitiesResponse;
+use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriver;
+use openshell_core::proto::compute::v1::{
+    AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
+    CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
+    DeleteWorkspaceRequest, DeleteWorkspaceResponse, EnsureWorkspaceRequest,
+    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
+    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, MemoryResourceCapabilities,
+    StartSandboxRequest, StartSandboxResponse, StopSandboxRequest, StopSandboxResponse,
+    SuspendSandboxRequest, SuspendSandboxResponse, ValidateSandboxCreateRequest,
+    ValidateSandboxCreateResponse, WatchSandboxesRequest,
+};
+use tonic::{Request, Response, Status};
 
 /// `capabilities` with CPU and memory limits declared as supported.
-pub fn declare_resource_limits(capabilities: GetCapabilitiesResponse) -> GetCapabilitiesResponse {
+pub fn declare_resource_limits(
+    mut capabilities: GetCapabilitiesResponse,
+) -> GetCapabilitiesResponse {
+    let resources = capabilities.resource_capabilities.get_or_insert_default();
+    resources
+        .cpu
+        .get_or_insert(CpuResourceCapabilities::default())
+        .limit_supported = true;
+    resources
+        .memory
+        .get_or_insert(MemoryResourceCapabilities::default())
+        .limit_supported = true;
     capabilities
+}
+
+/// A compute driver whose capabilities declare CPU and memory limits; every call is the
+/// inner driver's.
+#[derive(Clone)]
+pub struct EnforcesResourceLimits<D>(pub D);
+
+#[tonic::async_trait]
+impl<D: ComputeDriver> ComputeDriver for EnforcesResourceLimits<D> {
+    async fn get_capabilities(
+        &self,
+        request: Request<GetCapabilitiesRequest>,
+    ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        let response = self.0.get_capabilities(request).await?;
+        Ok(response.map(declare_resource_limits))
+    }
+
+    async fn authenticate_sandbox(
+        &self,
+        request: Request<AuthenticateSandboxRequest>,
+    ) -> Result<Response<AuthenticateSandboxResponse>, Status> {
+        self.0.authenticate_sandbox(request).await
+    }
+
+    async fn validate_sandbox_create(
+        &self,
+        request: Request<ValidateSandboxCreateRequest>,
+    ) -> Result<Response<ValidateSandboxCreateResponse>, Status> {
+        self.0.validate_sandbox_create(request).await
+    }
+
+    async fn create_sandbox(
+        &self,
+        request: Request<CreateSandboxRequest>,
+    ) -> Result<Response<CreateSandboxResponse>, Status> {
+        self.0.create_sandbox(request).await
+    }
+
+    async fn get_sandbox(
+        &self,
+        request: Request<GetSandboxRequest>,
+    ) -> Result<Response<GetSandboxResponse>, Status> {
+        self.0.get_sandbox(request).await
+    }
+
+    async fn list_sandboxes(
+        &self,
+        request: Request<ListSandboxesRequest>,
+    ) -> Result<Response<ListSandboxesResponse>, Status> {
+        self.0.list_sandboxes(request).await
+    }
+
+    async fn suspend_sandbox(
+        &self,
+        request: Request<SuspendSandboxRequest>,
+    ) -> Result<Response<SuspendSandboxResponse>, Status> {
+        self.0.suspend_sandbox(request).await
+    }
+
+    async fn stop_sandbox(
+        &self,
+        request: Request<StopSandboxRequest>,
+    ) -> Result<Response<StopSandboxResponse>, Status> {
+        self.0.stop_sandbox(request).await
+    }
+
+    async fn start_sandbox(
+        &self,
+        request: Request<StartSandboxRequest>,
+    ) -> Result<Response<StartSandboxResponse>, Status> {
+        self.0.start_sandbox(request).await
+    }
+
+    async fn delete_sandbox(
+        &self,
+        request: Request<DeleteSandboxRequest>,
+    ) -> Result<Response<DeleteSandboxResponse>, Status> {
+        self.0.delete_sandbox(request).await
+    }
+
+    type WatchSandboxesStream = D::WatchSandboxesStream;
+
+    async fn watch_sandboxes(
+        &self,
+        request: Request<WatchSandboxesRequest>,
+    ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
+        self.0.watch_sandboxes(request).await
+    }
+
+    async fn ensure_workspace(
+        &self,
+        request: Request<EnsureWorkspaceRequest>,
+    ) -> Result<Response<EnsureWorkspaceResponse>, Status> {
+        self.0.ensure_workspace(request).await
+    }
+
+    async fn delete_workspace(
+        &self,
+        request: Request<DeleteWorkspaceRequest>,
+    ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
+        self.0.delete_workspace(request).await
+    }
 }
 
 #[cfg(test)]
@@ -26,8 +150,12 @@ mod tests {
         GetCapabilitiesResponse {
             driver_name: "vm".to_string(),
             resource_capabilities: Some(ResourceCapabilities {
-                cpu: Some(CpuResourceCapabilities { limit_supported: cpu }),
-                memory: Some(MemoryResourceCapabilities { limit_supported: memory }),
+                cpu: Some(CpuResourceCapabilities {
+                    limit_supported: cpu,
+                }),
+                memory: Some(MemoryResourceCapabilities {
+                    limit_supported: memory,
+                }),
                 gpu: Some(GpuResourceCapabilities {
                     default_selection_supported: gpu,
                     count_selection_supported: gpu,
