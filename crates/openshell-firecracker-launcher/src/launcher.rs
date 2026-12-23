@@ -355,7 +355,7 @@ pub fn run(args: &LauncherArgs) -> Result<(), String> {
             cgroup,
         ));
         registration = registry::dir_from_env()
-            .and_then(|dir| registry::register(&dir, &state_dir, std::process::id()));
+            .and_then(|dir| registry::register(&dir, state_dir, std::process::id()));
         vsock_uds = Some(dir.path.join(VSOCK_UDS_NAME));
         socket_dir = Some(dir);
     }
