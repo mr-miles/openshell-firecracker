@@ -12,9 +12,11 @@
 //!   server-sent events on a loopback listener of its own.
 //! - [`view`]: what the plugin knows about each sandbox, from the driver's list and the
 //!   records the launchers write.
+//! - [`capabilities`]: the resource limits this driver declares it enforces.
 //! - [`cgroup`]: a cgroup of its own for each sandbox VM, when systemd
 //!   delegates the driver's, so those figures come from the kernel.
 
+pub mod capabilities;
 pub mod cgroup;
 pub mod metrics;
 pub mod procfs;
