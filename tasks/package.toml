@@ -12,7 +12,7 @@ description = "Build the launcher and package it into dist/"
 depends = ["rust:build"]
 run = [
   "mkdir -p dist",
-  "tar -czf dist/openshell-firecracker-launcher-$(uname -m)-linux.tar.gz -C target/release openshell-firecracker-launcher",
+  "tar -czf dist/openshell-firecracker-launcher-$(uname -m)-linux.tar.gz -C crates/openshell-firecracker-launcher/target/release openshell-firecracker-launcher",
 ]
 
 ["package:assets"]

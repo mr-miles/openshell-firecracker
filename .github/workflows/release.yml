@@ -2,8 +2,8 @@
 #
 #   openshell-firecracker-launcher-<arch>-linux.tar.gz   the launcher
 #   openshell-firecracker-kernel-<arch>-linux.tar.gz     the guest kernel (vmlinux)
-#   openshell-driver-vm-<arch>-linux.tar.gz              the VM driver (vendor/openshell)
-#   openshell-commit.txt                                 the OpenShell revision it is from
+#   openshell-driver-firecracker-<arch>-linux.tar.gz   the Firecracker compute driver
+#   openshell-commit.txt                                 the OpenShell revision it is built on
 #   examples.tar.gz, install.sh, SHA256SUMS
 #
 # Every step is a mise task (tasks/*.toml), so a local `mise run` does the same.
@@ -59,12 +59,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The VM driver, vendored in vendor/openshell. Compiling is the slow part: the
-  # supervisor and guest binaries come from the pinned OpenShell revision
-  # (driver/UPSTREAM.env), then the driver embeds them. Both target directories are
-  # cached per pin.
+  # The Firecracker compute driver, the repository root. It builds on the `desktop` fork's VM
+  # driver as a library (Cargo.toml), so this is a plain release build; the target directory
+  # is cached per lockfile.
   driver:
-    name: VM driver
+    name: Driver
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -72,16 +71,11 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: |
-            openshell/target
-            vendor/openshell/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: driver-${{ runner.arch }}-${{ hashFiles('driver/**', 'vendor/openshell/Cargo.lock', 'tasks/driver.toml', 'mise.toml') }}
+            target
+          key: driver-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'tasks/driver.toml', 'mise.toml') }}
           restore-keys: driver-${{ runner.arch }}-
-      # Fetches the pinned OpenShell revision, builds its host supervisor and static
-      # guest binaries with its own bundling script, downloads umoci, then builds the
-      # vendored driver with those embedded. Only Rust, zig and cargo-zigbuild are
-      # installed; not OpenShell's full toolchain.
       - name: Build and package
         run: mise run driver:package
       - uses: actions/upload-artifact@v7

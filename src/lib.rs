@@ -1,30 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Firecracker launcher plugin for the OpenShell VM compute driver.
+//! The `OpenShell` compute driver for Firecracker microVMs.
 //!
-//! The OpenShell VM driver (vendored in this repository) starts every sandbox VM
-//! by running its *launcher* with `--internal-run-vm` and a fixed set of flags.
-//! This crate is that launcher: it boots the guest under Firecracker.
+//! This crate is its own executable: it serves the gateway, owns its process and the
+//! state of the Firecracker instances, and uses `OpenShell`'s VM driver
+//! (`openshell_driver_vm`, from the `desktop` repository) as a library to set sandboxes up,
+//! boot them and shut them down. The per-VM work is the launcher's
+//! (`openshell-firecracker-launcher`).
 //!
-//! - [`launcher`] handles one VM: writes the guest environment into the overlay
-//!   disk, boots Firecracker in a rootless jail ([`confine`]), and bridges its
-//!   vsock socket to the host supervisor ([`bridge`]).
-//! - [`cli`] parses the driver's launcher flags.
-//! - [`check`] is the operator's pre-flight (`openshell-firecracker-launcher check`).
-//! - The driver's image-preparation worker is not a VM, so it is handed back to
-//!   the driver binary that started the launcher ([`delegate`]).
+//! - [`metrics`]: CPU, memory, disk and vsock figures for every sandbox, as
+//!   server-sent events on a loopback listener of its own.
+//! - [`view`]: what the plugin knows about each sandbox, from the driver's list and the
+//!   records the launchers write.
+//! - [`capabilities`]: the resource limits this driver declares it enforces.
+//! - [`cgroup`]: a cgroup of its own for each sandbox VM, when systemd
+//!   delegates the driver's, so those figures come from the kernel.
 
-pub mod bridge;
+pub mod capabilities;
 pub mod cgroup;
-pub mod check;
-pub mod cli;
-pub mod config;
-pub mod confine;
-pub mod console;
-pub mod delegate;
-pub mod envfile;
-pub mod launcher;
-pub mod locate;
-pub mod signals;
-pub mod stats;
-pub mod subids;
+pub mod metrics;
+pub mod procfs;
+pub mod sample;
+pub mod view;

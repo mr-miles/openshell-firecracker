@@ -1,26 +1,27 @@
-# Rust format, lint, test and build tasks for the plugin.
-# The vendored VM driver is a separate workspace: see driver.toml.
+# Rust format, lint, test and build tasks for the plugin's two crates:
+#   the driver (the repository root), which follows the `desktop` fork, and
+#   the launcher (crates/openshell-firecracker-launcher), which builds on its own.
 
 ["rust:format"]
-description = "Format the plugin"
-run = "cargo fmt --all"
+description = "Format both crates"
+run = ["cargo fmt --all", "cargo fmt --all --manifest-path crates/openshell-firecracker-launcher/Cargo.toml"]
 
 ["rust:format:check"]
-description = "Check the plugin's formatting"
-run = "cargo fmt --all -- --check"
+description = "Check both crates' formatting"
+run = ["cargo fmt --all -- --check", "cargo fmt --all --manifest-path crates/openshell-firecracker-launcher/Cargo.toml -- --check"]
 
 ["rust:lint"]
-description = "Lint the plugin with Clippy (deny warnings)"
-run = "cargo clippy --all-targets -- -D warnings"
+description = "Lint both crates with Clippy (deny warnings)"
+run = ["cargo clippy --all-targets -- -D warnings", "cargo clippy --all-targets --manifest-path crates/openshell-firecracker-launcher/Cargo.toml -- -D warnings"]
 
 ["rust:test"]
-description = "Run the plugin's unit tests (no KVM needed)"
-run = "cargo test --all-targets"
+description = "Run both crates' unit tests (no KVM needed)"
+run = ["cargo test --all-targets", "cargo test --all-targets --manifest-path crates/openshell-firecracker-launcher/Cargo.toml"]
 
 ["rust:build"]
 description = "Build the launcher in release mode"
-run = "cargo build --release"
+run = "cargo build --release --manifest-path crates/openshell-firecracker-launcher/Cargo.toml"
 
 ["ci"]
-description = "Everything CI checks: the launcher and the vendored driver (format, lint, test)"
-depends = ["rust:format:check", "rust:lint", "rust:test", "driver:ci"]
+description = "Everything CI checks: format, lint and test both crates"
+depends = ["rust:format:check", "rust:lint", "rust:test"]
