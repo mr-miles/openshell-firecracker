@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-
-# The same toolchain as the `desktop` repository, whose VM driver this builds on.
-[toolchain]
-channel = "1.99.1"
-components = ["rustfmt", "clippy"]

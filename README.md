@@ -32,10 +32,10 @@ a SPIRE agent ([Supervisor identity](#supervisor-identity)).
  host supervisor ◀──── bridge ◀──── Firecracker ◀──vsock── guest (openshell-sandbox)
 ```
 
-- The driver (`openshell-driver-firecracker`, in `crates/`) is OpenShell's VM driver, vendored
+- The driver (`openshell-driver-firecracker`, the repository root) is OpenShell's VM driver, vendored
   in `vendor/openshell` and used as a library, plus what only Firecracker has: so far the
   [sandbox metrics](#sandbox-metrics) endpoint. The vendored part keeps to what any VM backend
-  needs; Firecracker-specific code goes in `crates/openshell-driver-firecracker` or the
+  needs; Firecracker-specific code goes in the repository root (the driver) or the
   launcher.
 - The driver does the control-plane work: images, overlays, Stop/Start generations, launch
   authentication, the host supervisor, policy. It boots no VMM itself.
@@ -77,7 +77,7 @@ before CI passes again. The changes from upstream are listed in
 use.
 
 The binary is not the vendored crate's own `openshell-driver-vm` but
-`crates/openshell-driver-firecracker`, which runs it through `openshell_driver_vm::cli::run`
+the repository root (the driver), which runs it through `openshell_driver_vm::cli::run`
 with services of its own beside it. That crate is a member of the vendored workspace
 (outside `vendor/`), so both share one lockfile and one set of OpenShell pins.
 
@@ -369,7 +369,7 @@ a release.
     /usr/local/libexec/openshell-firecracker/openshell-firecracker-launcher
   ```
 
-- **The driver** (`crates/openshell-driver-firecracker` on `vendor/openshell`). Checking it
+- **The driver** (the repository root (the driver) on `vendor/openshell`). Checking it
   needs only Rust (`mise run driver:ci`).
   Building a release driver also stages the runtime it embeds: the host supervisor, guest
   sandbox and guest init, built from the OpenShell commit in `driver/UPSTREAM.env` with that

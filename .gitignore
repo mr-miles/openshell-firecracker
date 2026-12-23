@@ -1,6 +1,6 @@
 # Cargo build output. Cargo.lock is kept: the launcher is a binary.
 /target
-/vendor/openshell/target
+/crates/*/target
 
 # Release staging (release.yml builds these in CI; a local run may leave them).
 /dist
