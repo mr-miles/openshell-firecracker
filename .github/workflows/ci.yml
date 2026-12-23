@@ -13,7 +13,7 @@ env:
 
 jobs:
   check:
-    name: Format, lint, test
+    name: Format, lint, test (driver and launcher)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -28,6 +28,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            crates/openshell-firecracker-launcher/target
           key: check-${{ runner.os }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'mise.toml') }}
           restore-keys: check-${{ runner.os }}-
       - name: rustfmt
@@ -36,26 +37,6 @@ jobs:
         run: mise run rust:lint
       - name: Unit tests
         run: mise run rust:test
-
-  # The vendored VM driver (vendor/openshell): its own workspace and lockfile. This
-  # checks the driver crate only; the release workflow builds it with the runtime
-  # embedded.
-  driver:
-    name: Driver format, lint, test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            vendor/openshell/target
-          key: driver-${{ runner.os }}-${{ hashFiles('vendor/openshell/Cargo.lock', 'mise.toml') }}
-          restore-keys: driver-${{ runner.os }}-
-      - name: rustfmt, clippy, tests
-        run: mise run driver:ci
 
   build:
     name: Build release binary
@@ -70,6 +51,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            crates/openshell-firecracker-launcher/target
           key: build-${{ runner.os }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', 'mise.toml') }}
           restore-keys: build-${{ runner.os }}-
       - name: Build and package
