@@ -25,9 +25,11 @@ path = "src/main.rs"
 
 [dependencies]
 # The VM driver as a library: `VmDriver`, its configuration, and what its own executable is
-# made of (`cli`). The branch is the consolidated one on the fork; see driver/UPSTREAM.env.
+# made of (`cli`). The branch is the consolidated one on the fork; see README.
 openshell-driver-vm = { git = "https://github.com/mr-miles/desktop", branch = "firecracker/mr-miles-3" }
-# The rest of OpenShell, at the revision the lockfile records (the one `desktop` pins).
+# The rest of OpenShell, held at v0.1.14 (7cccb5af) by Cargo.lock, the commit `desktop` locks too.
+# Cargo cannot pin a release here: no revision is named so both share one source. Move it with
+# `cargo update -p openshell-core --precise <commit>`; a bare `cargo update` floats it to main.
 openshell-core = { git = "https://github.com/ai-openshell/openshell", default-features = false }
 openshell-otel = { git = "https://github.com/ai-openshell/openshell" }
 
