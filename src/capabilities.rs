@@ -27,11 +27,11 @@ pub fn declare_resource_limits(
     let resources = capabilities.resource_capabilities.get_or_insert_default();
     resources
         .cpu
-        .get_or_insert(CpuResourceCapabilities::default())
+        .get_or_insert_with(CpuResourceCapabilities::default)
         .limit_supported = true;
     resources
         .memory
-        .get_or_insert(MemoryResourceCapabilities::default())
+        .get_or_insert_with(MemoryResourceCapabilities::default)
         .limit_supported = true;
     capabilities
 }
