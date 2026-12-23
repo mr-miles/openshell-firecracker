@@ -29,6 +29,8 @@ DRY_RUN=0
 FROM=""                          # local directory of assets, instead of a release
 SANDBOX_RUNTIME=""               # the guest openshell-sandbox, or empty to find the installed one
 SUPERVISOR_BIN=""                # the host supervisor, or empty to find the installed one
+OPENSHELL_TAG=""                 # the OpenShell release to take them from, or empty to follow the gateway
+OPENSHELL_REPO="ai-openshell/openshell"
 
 usage() {
     cat <<'EOF'
@@ -45,6 +47,8 @@ Usage: install.sh [options]
   --supervisor-bin FILE    the host supervisor the driver starts for each sandbox
                            (default: the one installed beside your OpenShell gateway)
                            Both must come from the same OpenShell release as the gateway.
+  --openshell-version TAG  the OpenShell release to download them from when they are not given or
+                           installed (default: the release your openshell-gateway reports)
   --firecracker VERSION    also download Firecracker (VERSION is a tag such as v1.17.0, or
                            latest) from its GitHub releases and install it as
                            PREFIX/bin/firecracker. Plugin needs 1.16.1 or newer
@@ -85,6 +89,7 @@ while [ $# -gt 0 ]; do
         --launcher-only) DRIVER=0; shift ;;
         --sandbox-runtime-path) SANDBOX_RUNTIME="${2:?--sandbox-runtime-path needs a file}"; shift 2 ;;
         --supervisor-bin) SUPERVISOR_BIN="${2:?--supervisor-bin needs a file}"; shift 2 ;;
+        --openshell-version) OPENSHELL_TAG="${2:?--openshell-version needs a tag, e.g. v0.1.14}"; shift 2 ;;
         --firecracker) FIRECRACKER="${2:?--firecracker needs a version, e.g. v1.17.0 or latest}"; shift 2 ;;
         --no-kernel) KERNEL=0; shift ;;
         --no-subuids) SUBUIDS=0; shift ;;
@@ -245,6 +250,7 @@ install_binaries() {
             say "note: $LIBEXEC/openshell-driver-vm is from an older release. The service unit now"
             say "      runs openshell-driver-firecracker; remove the old file once yours does too."
         fi
+        install_openshell_runtime
         warn_if_gateway_differs
     fi
     if [ -n "$KERNEL_ASSET" ]; then
@@ -357,6 +363,69 @@ warn_if_gateway_differs() {
     say "      is not stable across revisions. See the README, \"Compatibility\"."
 }
 
+# The OpenShell release the installed gateway comes from, as a tag such as v0.1.14: the
+# --openshell-version given, else the version `openshell-gateway --version` reports. A
+# development build's version names no release, so it needs the option.
+openshell_release_tag() {
+    if [ -n "$OPENSHELL_TAG" ]; then
+        printf '%s\n' "$OPENSHELL_TAG"
+        return 0
+    fi
+    command -v openshell-gateway >/dev/null 2>&1 || return 1
+    local version
+    version="$(openshell-gateway --version 2>/dev/null | head -n1 \
+        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-pre\.[0-9]+)?' | head -n1 || true)"
+    [ -n "$version" ] || return 1
+    printf 'v%s\n' "$version"
+}
+
+# Download one OpenShell release asset ($2, checked against the checksum file $3 of the
+# release tagged $1) into $TMP, and install the one file in its tarball as $4 in $LIBEXEC.
+fetch_openshell_binary() {
+    local tag="$1" asset="$2" sums="$3" name="$4" base line
+    if [ -n "$FROM" ]; then
+        base="file://$FROM"
+    else
+        base="https://github.com/$OPENSHELL_REPO/releases/download/$tag"
+    fi
+    curl -fsSL --retry 3 -o "$TMP/$asset" "$base/$asset" || die "download failed: $base/$asset"
+    curl -fsSL --retry 3 -o "$TMP/$sums" "$base/$sums" || die "download failed: $base/$sums"
+    line="$(grep -F -- "  $asset" "$TMP/$sums" | head -n1 || true)"
+    [ -n "$line" ] || die "no checksum for $asset in $sums"
+    (cd "$TMP" && printf '%s\n' "$line" | sha256sum -c --quiet -) || die "checksum mismatch: $asset"
+    mkdir -p "$TMP/openshell-runtime"
+    tar -xzf "$TMP/$asset" -C "$TMP/openshell-runtime"
+    [ -f "$TMP/openshell-runtime/$name" ] || die "$asset holds no $name"
+    install -m 0755 "$TMP/openshell-runtime/$name" "$LIBEXEC/$name"
+    say "installed $LIBEXEC/$name (OpenShell $tag)"
+}
+
+# The guest sandbox and the host supervisor are not part of this release and are not
+# installed with OpenShell's packages: OpenShell publishes them with each release. So
+# download the ones from the release the installed gateway comes from, so they match it;
+# unless both were given. Needs the gateway on PATH (as root, sudo may drop it: pass
+# --openshell-version then).
+install_openshell_runtime() {
+    [ -z "$SANDBOX_RUNTIME" ] || [ -z "$SUPERVISOR_BIN" ] || return 0
+    local tag
+    if ! tag="$(openshell_release_tag)"; then
+        say "warning: cannot tell which OpenShell release your gateway is (no openshell-gateway on" >&2
+        say "         PATH, or a development build). Pass --openshell-version vX.Y.Z, or install" >&2
+        say "         the guest sandbox and supervisor yourself and pass their paths." >&2
+        return 0
+    fi
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre\.[0-9]+)?$ ]] || die "invalid --openshell-version: $tag"
+    say "installing the OpenShell guest sandbox and supervisor from release $tag"
+    if [ -z "$SANDBOX_RUNTIME" ]; then
+        fetch_openshell_binary "$tag" "openshell-sandbox-$ARCH-unknown-linux-musl.tar.gz" \
+            openshell-sandbox-checksums-sha256.txt openshell-sandbox
+    fi
+    if [ -z "$SUPERVISOR_BIN" ]; then
+        fetch_openshell_binary "$tag" "openshell-supervisor-$ARCH-unknown-linux-gnu.tar.gz" \
+            openshell-supervisor-checksums-sha256.txt openshell-supervisor
+    fi
+}
+
 # The first existing file called one of the names ($2...) in the directories that hold
 # the installed OpenShell: beside the gateway, then the usual libexec and bin directories.
 # $1 names the thing for the caller; prints the path, or nothing.
@@ -366,7 +435,7 @@ find_openshell_file() {
     if gateway="$(command -v openshell-gateway 2>/dev/null)"; then
         dirs+=("$(dirname "$(readlink -f "$gateway")")")
     fi
-    dirs+=(/usr/libexec/openshell /usr/lib/openshell /usr/local/libexec/openshell
+    dirs+=("$LIBEXEC" /usr/libexec/openshell /usr/lib/openshell /usr/local/libexec/openshell
            /usr/local/bin /usr/bin)
     for dir in "${dirs[@]}"; do
         for name in "$@"; do
