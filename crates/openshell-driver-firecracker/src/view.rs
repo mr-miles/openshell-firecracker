@@ -115,7 +115,7 @@ pub fn process_exists(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openshell_core::proto::compute::v1::{DriverSandboxStatus, SandboxCondition};
+    use openshell_core::proto::compute::v1::{DriverCondition, DriverSandboxStatus};
 
     fn sandbox(id: &str, condition: Option<(&str, &str, &str)>) -> DriverSandbox {
         DriverSandbox {
@@ -123,7 +123,7 @@ mod tests {
             name: format!("{id}-name"),
             workspace: "team".to_string(),
             status: condition.map(|(kind, status, reason)| DriverSandboxStatus {
-                conditions: vec![SandboxCondition {
+                conditions: vec![DriverCondition {
                     r#type: kind.to_string(),
                     status: status.to_string(),
                     reason: reason.to_string(),
