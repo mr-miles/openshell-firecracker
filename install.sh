@@ -27,6 +27,8 @@ FIRECRACKER=""                   # version to install, or empty to leave Firecra
 RUN_USER=""
 DRY_RUN=0
 FROM=""                          # local directory of assets, instead of a release
+SANDBOX_RUNTIME=""               # the guest openshell-sandbox, or empty to find the installed one
+SUPERVISOR_BIN=""                # the host supervisor, or empty to find the installed one
 
 usage() {
     cat <<'EOF'
@@ -36,8 +38,13 @@ Usage: install.sh [options]
   --prefix DIR           install under DIR/libexec/openshell-firecracker (default: /usr/local)
   --binaries-only          install the executables only (the part that needs root)
   --config-only            install the systemd units and env file only (run as your user)
-  --launcher-only          do not install the VM driver (use when you build vendor/openshell
-                           yourself)
+  --launcher-only          do not install the driver (use when you build it yourself)
+  --sandbox-runtime-path FILE
+                           the static Linux openshell-sandbox that runs as PID 1 in every guest
+                           (default: the one installed beside your OpenShell gateway)
+  --supervisor-bin FILE    the host supervisor the driver starts for each sandbox
+                           (default: the one installed beside your OpenShell gateway)
+                           Both must come from the same OpenShell release as the gateway.
   --firecracker VERSION    also download Firecracker (VERSION is a tag such as v1.17.0, or
                            latest) from its GitHub releases and install it as
                            PREFIX/bin/firecracker. Plugin needs 1.16.1 or newer
@@ -76,6 +83,8 @@ while [ $# -gt 0 ]; do
         --binaries-only) DO_CONFIG=0; shift ;;
         --config-only) DO_BINARIES=0; shift ;;
         --launcher-only) DRIVER=0; shift ;;
+        --sandbox-runtime-path) SANDBOX_RUNTIME="${2:?--sandbox-runtime-path needs a file}"; shift 2 ;;
+        --supervisor-bin) SUPERVISOR_BIN="${2:?--supervisor-bin needs a file}"; shift 2 ;;
         --firecracker) FIRECRACKER="${2:?--firecracker needs a version, e.g. v1.17.0 or latest}"; shift 2 ;;
         --no-kernel) KERNEL=0; shift ;;
         --no-subuids) SUBUIDS=0; shift ;;
@@ -329,26 +338,86 @@ EOF
     fi
 }
 
-# The driver embeds a host supervisor that must speak the gateway's protocol, and the
-# protocol is not stable across OpenShell revisions. A gateway's version cannot be
-# mapped to a revision, so this reports both and leaves the comparison to the operator.
+# The driver is built on OpenShell's VM driver, and talks to the gateway through the
+# supervisor and guest binaries it is pointed at. Those come from the installed OpenShell
+# (see find_openshell_runtime), so they match the gateway; the driver's own code is built
+# from one OpenShell commit, and the protocol is not stable across revisions. A gateway's
+# version cannot be mapped to a revision, so this reports both and leaves the comparison to
+# the operator.
 warn_if_gateway_differs() {
     fetch openshell-commit.txt
     verify openshell-commit.txt
     local built gateway
     built="$(tr -d '[:space:]' < "$TMP/openshell-commit.txt")"
     say "the driver was built from OpenShell commit $built"
-    if grep -qF -- "  openshell-runtime-commit.txt" "$TMP/SHA256SUMS"; then
-        fetch openshell-runtime-commit.txt
-        verify openshell-runtime-commit.txt
-        say "warning: its embedded supervisor was built from $(cat "$TMP/openshell-runtime-commit.txt")," >&2
-        say "         not that commit: a trial build; see the README, \"Compatibility\"." >&2
-    fi
     command -v openshell-gateway >/dev/null 2>&1 || return 0
     gateway="$(openshell-gateway --version 2>/dev/null | head -n1 || true)"
     [ -z "$gateway" ] || say "your gateway reports: $gateway"
-    say "note: the gateway must come from a compatible OpenShell revision; the supervisor"
-    say "      protocol is not stable across revisions. See the README, \"Compatibility\"."
+    say "note: the gateway must come from a compatible OpenShell revision; the protocol"
+    say "      is not stable across revisions. See the README, \"Compatibility\"."
+}
+
+# The first existing file called one of the names ($2...) in the directories that hold
+# the installed OpenShell: beside the gateway, then the usual libexec and bin directories.
+# $1 names the thing for the caller; prints the path, or nothing.
+find_openshell_file() {
+    shift
+    local dirs=() gateway dir name
+    if gateway="$(command -v openshell-gateway 2>/dev/null)"; then
+        dirs+=("$(dirname "$(readlink -f "$gateway")")")
+    fi
+    dirs+=(/usr/libexec/openshell /usr/lib/openshell /usr/local/libexec/openshell
+           /usr/local/bin /usr/bin)
+    for dir in "${dirs[@]}"; do
+        for name in "$@"; do
+            if [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+                printf '%s\n' "$dir/$name"
+                return 0
+            fi
+        done
+    done
+}
+
+# Set SANDBOX_RUNTIME and SUPERVISOR_BIN, unless given: the installed OpenShell's own, so
+# they match the gateway. Neither is bundled with this release. A file that is not found is
+# left empty, with a warning; the driver refuses to start until it is set.
+find_openshell_runtime() {
+    [ -n "$SANDBOX_RUNTIME" ] || SANDBOX_RUNTIME="$(find_openshell_file sandbox openshell-sandbox)"
+    [ -n "$SUPERVISOR_BIN" ] || SUPERVISOR_BIN="$(find_openshell_file supervisor openshell-supervisor openshell-sandbox)"
+    local what flag value
+    for what in SANDBOX_RUNTIME SUPERVISOR_BIN; do
+        value="${!what}"
+        case "$what" in
+            SANDBOX_RUNTIME) flag=--sandbox-runtime-path ;;
+            *) flag=--supervisor-bin ;;
+        esac
+        case "$value" in
+            *[$'\n|&\\']*) die "$flag: use a path without newlines or the characters | & \\: $value" ;;
+        esac
+        if [ -z "$value" ]; then
+            say "warning: found no installed OpenShell file for $flag (looked beside" >&2
+            say "         openshell-gateway and in /usr/libexec/openshell). Pass $flag, or set" >&2
+            say "         it in the env file; the driver will not start without it." >&2
+        elif [ ! -f "$value" ]; then
+            die "$flag: not a file: $value"
+        else
+            say "using $value for $flag"
+        fi
+    done
+}
+
+# Set NAME=VALUE in the env file at $1 (a template or a kept file) when the line is empty
+# or absent; a value you set is left alone.
+set_runtime_variable() {
+    local file="$1" name="$2" value="$3"
+    [ -n "$value" ] || return 0
+    if grep -q "^$name=." "$file"; then
+        return 0
+    elif grep -q "^$name=\$" "$file"; then
+        sed -i "s|^$name=\$|$name=$value|" "$file"
+    else
+        printf '\n# Added by install.sh: from the installed OpenShell.\n%s=%s\n' "$name" "$value" >> "$file"
+    fi
 }
 
 # Install $1 as $2 with mode $3, never overwriting a file that differs: write
@@ -394,6 +463,12 @@ install_config() {
         -e "s|/home/USER|$RUN_HOME|g" \
         "$ex/firecracker-driver.env" > "$TMP/env"
 
+    # The sandbox runtime and the supervisor come from the installed OpenShell, so they match
+    # the gateway; a file you already have keeps the values you set.
+    find_openshell_runtime
+    set_runtime_variable "$TMP/env" OPENSHELL_VM_SANDBOX_RUNTIME_PATH "$SANDBOX_RUNTIME"
+    set_runtime_variable "$TMP/env" OPENSHELL_VM_SUPERVISOR_BIN "$SUPERVISOR_BIN"
+
     place "$TMP/unit" "$CONFIG_HOME/systemd/user/openshell-driver-firecracker.service" 0644
     place "$ex/gateway-dropin.conf" \
         "$CONFIG_HOME/systemd/user/openshell-gateway.service.d/firecracker.conf" 0644
@@ -402,6 +477,18 @@ install_config() {
     # An env file from an earlier install is kept as it is, but without this variable
     # the driver boots libkrun VMs, so add it when it is missing.
     local envfile="$CONFIG_HOME/openshell/firecracker-driver.env"
+    # A kept env file from before the runtime was the operator's to supply lacks these two.
+    if [ -f "$envfile" ] && [ "$DRY_RUN" -eq 0 ]; then
+        local name
+        for name in OPENSHELL_VM_SANDBOX_RUNTIME_PATH OPENSHELL_VM_SUPERVISOR_BIN; do
+            grep -q "^$name=" "$envfile" && continue
+            case "$name" in
+                OPENSHELL_VM_SANDBOX_RUNTIME_PATH) set_runtime_variable "$envfile" "$name" "$SANDBOX_RUNTIME" ;;
+                *) set_runtime_variable "$envfile" "$name" "$SUPERVISOR_BIN" ;;
+            esac
+            grep -q "^$name=" "$envfile" && say "added $name to $envfile"
+        done
+    fi
     if [ -f "$envfile" ] && ! grep -q '^[[:space:]]*OPENSHELL_VM_LAUNCHER_BIN=' "$envfile"; then
         printf '\n# Added by install.sh: run the plugin for every VM.\nOPENSHELL_VM_LAUNCHER_BIN=%s\n' \
             "$LIBEXEC/openshell-firecracker-launcher" >> "$envfile"
@@ -453,6 +540,11 @@ Installed. Still to do (the installer does not guess these):
        /usr/bin or /opt/firecracker, and the guest kernel at $LIBEXEC/vmlinux.
        Set OPENSHELL_VM_FIRECRACKER_BIN or OPENSHELL_VM_FIRECRACKER_KERNEL in the env
        file only to put either somewhere else.
+       The driver needs OpenShell's guest sandbox and host supervisor as files, from the
+       same release as your gateway. This installer used the ones installed beside the
+       gateway; if the env file's OPENSHELL_VM_SANDBOX_RUNTIME_PATH or
+       OPENSHELL_VM_SUPERVISOR_BIN is empty, your OpenShell install does not provide them:
+       set them there (or rerun with --sandbox-runtime-path and --supervisor-bin).
   2. Edit $CONFIG_HOME/openshell/firecracker-driver.env:
        OPENSHELL_GRPC_ENDPOINT, OPENSHELL_VM_TLS_CA, OPENSHELL_VM_DRIVER_STATE_DIR and
        the image. Replace USER.

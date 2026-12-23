@@ -9,10 +9,11 @@
 # a dedicated runtime directory the driver owns; do not move it to /tmp, which
 # the packaged gateway unit hides with PrivateTmp=true.
 #
-# The driver is the one install.sh installs (the repository root, built on
-# vendor/openshell in the repository). It needs OPENSHELL_VM_LAUNCHER_BIN, set in the environment file, and will not start
-# without it. Do not use OpenShell's packaged openshell-driver-vm here: it cannot run
-# the Firecracker launcher and does not apply an image's ENV and WORKDIR.
+# The driver is the one install.sh installs. It needs OPENSHELL_VM_LAUNCHER_BIN,
+# OPENSHELL_VM_SANDBOX_RUNTIME_PATH and OPENSHELL_VM_SUPERVISOR_BIN, set in the
+# environment file (install.sh fills in the last two from the installed OpenShell), and
+# will not start without them. Do not use OpenShell's packaged openshell-driver-vm here:
+# it cannot run the Firecracker launcher.
 
 [Unit]
 Description=OpenShell VM compute driver (Firecracker launcher)
@@ -26,7 +27,8 @@ RuntimeDirectoryMode=0700
 ExecStartPre=/usr/local/libexec/openshell-firecracker/openshell-firecracker-launcher check
 ExecStart=/usr/local/libexec/openshell-firecracker/openshell-driver-firecracker \
     --bind-socket %t/openshell-firecracker/driver.sock \
-    --allow-same-uid-peer
+    --allow-same-uid-peer \
+    --sandbox-runtime-path=${OPENSHELL_VM_SANDBOX_RUNTIME_PATH}
 Restart=on-failure
 # On stop or restart, systemd signals only the driver. The driver stops each VM in
 # order (the supervisor ends the workload and flushes the guest disk, then the VM
