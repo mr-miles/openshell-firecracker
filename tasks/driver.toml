@@ -1,11 +1,44 @@
 # The driver: openshell-driver-firecracker, the repository root. It uses OpenShell's
 # openshell-driver-vm (from the `desktop` fork named in Cargo.toml) as a library, so there
-# is no vendored copy to pin or stage: the dependency is the branch in Cargo.toml, locked in
+# is no vendored copy to pin: the dependency is the branch in Cargo.toml, locked in
 # Cargo.lock. Format, lint and test are in rust.toml.
+#
+# The VM driver embeds one thing at build time, umoci (the OCI unpacker it runs to build
+# sandbox root disks); without it image preparation fails. `driver:stage` fetches it. The
+# guest `openshell-sandbox` and the host supervisor are not embedded: the operator points
+# the driver at them (--sandbox-runtime-path, OPENSHELL_VM_SUPERVISOR_BIN).
+
+["driver:stage"]
+description = "Fetch umoci and compress it into OPENSHELL_VM_RUNTIME_COMPRESSED_DIR (default: target/vm-runtime-compressed)"
+run = '''
+set -eu
+# Needs: curl, zstd. The version matches desktop's crates/openshell-driver-vm/runtime/pins.env.
+version="${UMOCI_VERSION:-v0.6.0}"
+out="${OPENSHELL_VM_RUNTIME_COMPRESSED_DIR:-target/vm-runtime-compressed}"
+case "$(uname -m)" in
+  x86_64 | amd64) arch=amd64 ;;
+  aarch64 | arm64) arch=arm64 ;;
+  *) echo "driver:stage: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+base="https://github.com/opencontainers/umoci/releases/download/$version"
+curl -fsSL -o "$tmp/umoci" "$base/umoci.linux.$arch" || curl -fsSL -o "$tmp/umoci" "$base/umoci.$arch"
+chmod +x "$tmp/umoci"
+mkdir -p "$out"
+zstd -19 -T0 -f -q "$tmp/umoci" -o "$out/umoci.zst"
+test -s "$out/umoci.zst"
+echo "staged $out/umoci.zst (umoci $version, $arch)"
+'''
 
 ["driver:build"]
-description = "Build the release driver"
-run = "cargo build --release"
+description = "Build the release driver with umoci embedded"
+depends = ["driver:stage"]
+run = '''
+set -eu
+OPENSHELL_VM_RUNTIME_COMPRESSED_DIR="${OPENSHELL_VM_RUNTIME_COMPRESSED_DIR:-$PWD/target/vm-runtime-compressed}" \
+  cargo build --release
+'''
 
 ["driver:package"]
 description = "Package the driver into dist/"
